@@ -744,3 +744,238 @@ export async function denyCompanyMealRequest(mealId: string, customMessage: stri
         return { success: false, error: err?.message || 'Failed to deny meal request.' };
     }
 }
+
+export interface SquareCatalogItem {
+    id: string;
+    name: string;
+    description: string;
+    categoryName: string;
+    imageUrl: string | null;
+    price: number;
+    variations: { name: string; price: number }[];
+}
+
+export async function fetchSquareCatalogItems(): Promise<{ success: boolean; items?: SquareCatalogItem[]; error?: string }> {
+    const token = process.env.SQUARE_ACCESS_TOKEN;
+    if (!token) {
+        return { success: false, error: 'SQUARE_ACCESS_TOKEN is not configured.' };
+    }
+
+    try {
+        const allObjects: any[] = [];
+        let cursor: string | undefined = undefined;
+        let pages = 0;
+
+        while (pages < 30) {
+            pages += 1;
+            const url = new URL('https://connect.squareup.com/v2/catalog/list');
+            url.searchParams.set('types', 'ITEM,CATEGORY,IMAGE');
+            if (cursor) url.searchParams.set('cursor', cursor);
+
+            const res = await fetch(url.toString(), {
+                headers: {
+                    'Square-Version': '2024-12-18',
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json',
+                },
+                cache: 'no-store',
+            });
+
+            const data = await res.json();
+            if (!res.ok) {
+                return { success: false, error: data?.errors?.[0]?.detail || `Square API error (${res.status})` };
+            }
+
+            if (Array.isArray(data.objects)) {
+                allObjects.push(...data.objects);
+            }
+
+            if (!data.cursor) break;
+            cursor = data.cursor;
+        }
+
+        const categoryMap = new Map<string, string>();
+        const imageMap = new Map<string, string>();
+
+        for (const obj of allObjects) {
+            if (obj.is_deleted) continue;
+            if (obj.type === 'CATEGORY' && obj.category_data?.name) {
+                categoryMap.set(obj.id, obj.category_data.name);
+            } else if (obj.type === 'IMAGE' && obj.image_data?.url) {
+                imageMap.set(obj.id, obj.image_data.url);
+            }
+        }
+
+        const items: SquareCatalogItem[] = [];
+        for (const obj of allObjects) {
+            if (obj.type !== 'ITEM' || obj.is_deleted || obj.item_data?.is_archived) continue;
+            const itemData = obj.item_data || {};
+            const name = (itemData.name || '').trim();
+            if (!name) continue;
+
+            const catId = itemData.category_id || itemData.categories?.[0]?.id || itemData.reporting_category?.id;
+            const categoryName = (catId && categoryMap.get(catId)) || 'Uncategorized';
+
+            const firstImageId = itemData.image_ids?.[0];
+            const imageUrl = (firstImageId && imageMap.get(firstImageId)) || null;
+
+            const variations = (itemData.variations || []).map((v: any) => {
+                const vData = v.item_variation_data || {};
+                const cents = vData.price_money?.amount;
+                return {
+                    name: vData.name || 'Regular',
+                    price: typeof cents === 'number' ? cents / 100 : 0,
+                };
+            });
+
+            const firstPriced = variations.find((v: any) => v.price > 0) || variations[0];
+            const price = firstPriced ? firstPriced.price : 0;
+
+            items.push({
+                id: obj.id,
+                name,
+                description: (itemData.description_plaintext || itemData.description || '').trim(),
+                categoryName,
+                imageUrl,
+                price,
+                variations,
+            });
+        }
+
+        items.sort((a, b) => a.name.localeCompare(b.name));
+        return { success: true, items };
+    } catch (err: any) {
+        console.error('[fetchSquareCatalogItems] Error:', err);
+        return { success: false, error: err?.message || 'Failed to fetch Square catalog.' };
+    }
+}
+
+export async function importSquareMeals(
+    items: SquareCatalogItem[],
+    targetCompanyId: string | null,
+    mealType: string = 'lunch'
+) {
+    const supabase = createAdminClient();
+    const cleanTargetCompanyId = targetCompanyId && targetCompanyId !== 'master' ? targetCompanyId : null;
+
+    if (!items || items.length === 0) {
+        return { success: false, error: 'No Square items selected.' };
+    }
+
+    try {
+        const { data: existingTargetMeals } = cleanTargetCompanyId
+            ? await supabase.from('meals').select('sort_order').eq('company_id', cleanTargetCompanyId)
+            : await supabase.from('meals').select('sort_order').is('company_id', null);
+
+        let nextSortOrder = (existingTargetMeals || []).reduce(
+            (max: number, m: any) => Math.max(max, m.sort_order || 0),
+            0
+        );
+
+        const inferCategory = (item: SquareCatalogItem): string => {
+            if (mealType !== 'lunch') return mealType;
+            const hay = `${item.name} ${item.categoryName}`.toLowerCase();
+            if (hay.includes('salad')) return 'salad';
+            if (hay.includes('cookie') || hay.includes('brownie')) return 'cookie';
+            if (hay.includes('sandwich') || hay.includes('wrap') || hay.includes('club') || hay.includes('blt')) return 'sandwich';
+            return 'sandwich';
+        };
+
+        const payloads: any[] = [];
+        for (const item of items) {
+            nextSortOrder += 1;
+            let hostedImageUrl = item.imageUrl || '';
+
+            if (item.imageUrl) {
+                try {
+                    const imgRes = await fetch(item.imageUrl);
+                    if (imgRes.ok) {
+                        const contentType = imgRes.headers.get('content-type') || 'image/jpeg';
+                        const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+                        const fileName = `square-${crypto.randomUUID()}.${ext}`;
+                        const buffer = Buffer.from(await imgRes.arrayBuffer());
+                        const { data: uploadData, error: uploadErr } = await supabase.storage
+                            .from('meal-images')
+                            .upload(fileName, buffer, { contentType });
+                        if (!uploadErr && uploadData?.path) {
+                            const { data: { publicUrl } } = supabase.storage.from('meal-images').getPublicUrl(uploadData.path);
+                            hostedImageUrl = publicUrl;
+                        }
+                    }
+                } catch (imgErr) {
+                    console.warn('[importSquareMeals] Image download fallback to Square URL:', imgErr);
+                }
+            }
+
+            const cat = inferCategory(item);
+            payloads.push({
+                name: item.name,
+                description: item.description || '',
+                price: item.price > 0 ? item.price : 19,
+                junior_price: mealType === 'lunch' ? (item.price > 0 ? Math.max(item.price - 1.5, 0) : 17.5) : null,
+                sandwich_price: mealType === 'lunch' && cat === 'sandwich' ? (item.price > 0 ? Math.max(item.price - 4.5, 0) : 14.5) : null,
+                box_includes: mealType === 'lunch' ? 'Sandwich, chips, cookie' : null,
+                junior_box_includes: mealType === 'lunch' ? 'Smaller sandwich, chips, cookie' : null,
+                category: cat,
+                meal_type: mealType,
+                lunch_package: mealType === 'lunch' ? 'box' : null,
+                allow_split_box: mealType === 'lunch',
+                allergens: [],
+                is_active: true,
+                approval_status: 'approved',
+                sort_order: nextSortOrder,
+                image_url: hostedImageUrl,
+                box_lunch_image_url: null,
+                junior_box_lunch_image_url: null,
+                sandwich_image_url: null,
+                company_id: cleanTargetCompanyId,
+            });
+        }
+
+        const { data: insertedMeals, error: insertError } = await supabase
+            .from('meals')
+            .insert(payloads)
+            .select();
+
+        if (insertError) {
+            return { success: false, error: insertError.message };
+        }
+
+        if (cleanTargetCompanyId && insertedMeals && insertedMeals.length > 0) {
+            const selectionRows = insertedMeals.map((m: any) => ({
+                company_id: cleanTargetCompanyId,
+                meal_id: m.id,
+                is_selected: true,
+                sort_order: m.sort_order || 0,
+            }));
+
+            await Promise.all([
+                supabase.from('company_menu_selections').upsert(selectionRows, { onConflict: 'company_id,meal_id' }),
+                supabase.from('company_app_config')
+                    .update({ use_custom_menu: true })
+                    .eq('company_id', cleanTargetCompanyId),
+            ]);
+        }
+
+        await logActivity({
+            userRole: 'admin',
+            action: 'meals_imported_from_square',
+            entityType: 'meal',
+            entityId: cleanTargetCompanyId || undefined,
+            details: {
+                target_company_id: cleanTargetCompanyId,
+                count: insertedMeals?.length || 0,
+                meal_type: mealType,
+            },
+        });
+
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data: insertedMeals || [] };
+    } catch (err: any) {
+        console.error('[importSquareMeals] Error:', err);
+        return { success: false, error: err?.message || 'Failed to import meals from Square.' };
+    }
+}
