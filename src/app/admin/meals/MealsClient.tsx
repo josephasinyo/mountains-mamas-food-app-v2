@@ -6,7 +6,8 @@ import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import {
     createMeal, updateMeal, deleteMeal, toggleMealActive, updateMealSortOrder,
-    cloneMealsToMenu, toggleCompanyCustomMenu, toggleCompanyMenuEditing
+    cloneMealsToMenu, toggleCompanyCustomMenu, toggleCompanyMenuEditing,
+    fetchSquareCatalogItems, importSquareMeals, type SquareCatalogItem
 } from './actions';
 import type { Meal, MealType } from '@/lib/supabase/types';
 import { Button } from '@/components/ui/button';
@@ -39,7 +40,7 @@ import {
     Plus, MoreHorizontal, Pencil, Trash2, Eye, EyeOff, 
     UtensilsCrossed, Upload, X, ImageIcon, LayoutGrid, List, Search,
     ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Printer, Coffee, Moon, Sparkles, Sun,
-    Bold, Italic, Highlighter, Copy, Building2, Globe, CheckSquare, Square, RotateCcw, Loader2
+    Bold, Italic, Highlighter, Copy, Building2, Globe, CheckSquare, Square, RotateCcw, Loader2, CloudDownload
 } from 'lucide-react';
 
 const MEAL_TYPE_TABS: { key: 'all' | MealType; label: string; icon?: any }[] = [
@@ -90,6 +91,16 @@ export function MealsClient({ initialMeals, companies = [], initialCompanyId = n
     const [isTogglingSelfEdit, setIsTogglingSelfEdit] = useState(false);
     const [isCopyFromMasterOpen, setIsCopyFromMasterOpen] = useState(false);
     const [masterPickerIds, setMasterPickerIds] = useState<string[]>([]);
+
+    // Square Import Modal State
+    const [isSquareModalOpen, setIsSquareModalOpen] = useState(false);
+    const [squareLoading, setSquareLoading] = useState(false);
+    const [squareImporting, setSquareImporting] = useState(false);
+    const [squareItems, setSquareItems] = useState<SquareCatalogItem[]>([]);
+    const [squareSelectedIds, setSquareSelectedIds] = useState<string[]>([]);
+    const [squareSearch, setSquareSearch] = useState('');
+    const [squareCategoryFilter, setSquareCategoryFilter] = useState('all');
+    const [squareTargetMealType, setSquareTargetMealType] = useState<MealType>('lunch');
 
     const [activeMealTypeTab, setActiveMealTypeTab] = useState<'all' | MealType>('all');
     const [open, setOpen] = useState(false);
@@ -399,6 +410,56 @@ export function MealsClient({ initialMeals, companies = [], initialCompanyId = n
         }
     }
 
+    async function openSquareImport() {
+        setIsSquareModalOpen(true);
+        setSquareSelectedIds([]);
+        setSquareSearch('');
+        setSquareCategoryFilter('all');
+        setSquareTargetMealType(activeMealTypeTab !== 'all' ? activeMealTypeTab : 'lunch');
+        setSquareLoading(true);
+        try {
+            const res = await fetchSquareCatalogItems();
+            if (res.success && res.items) {
+                setSquareItems(res.items);
+            } else {
+                toast.error(res.error || 'Failed to load Square catalog');
+            }
+        } finally {
+            setSquareLoading(false);
+        }
+    }
+
+    async function handleImportFromSquare() {
+        if (squareSelectedIds.length === 0) return;
+        const selected = squareItems.filter(i => squareSelectedIds.includes(i.id));
+        if (selected.length === 0) return;
+
+        setSquareImporting(true);
+        try {
+            const targetId = selectedMenuCompanyId === 'master' ? null : selectedMenuCompanyId;
+            const res = await importSquareMeals(selected, targetId, squareTargetMealType);
+            if (res.success && res.data) {
+                setMeals(prev => [...prev, ...(res.data as Meal[])]);
+                if (targetId) {
+                    setCompanyConfigs(prev => ({
+                        ...prev,
+                        [targetId]: {
+                            ...(prev[targetId] || { allow_company_menu_editing: false }),
+                            use_custom_menu: true,
+                        }
+                    }));
+                }
+                setIsSquareModalOpen(false);
+                setSquareSelectedIds([]);
+                toast.success(`Imported ${res.data.length} meal${res.data.length === 1 ? '' : 's'} from Square into ${currentMenuLabel}`);
+            } else {
+                toast.error(res.error || 'Failed to import meals from Square');
+            }
+        } finally {
+            setSquareImporting(false);
+        }
+    }
+
     async function handleCopyFromMaster() {
         if (!selectedCompany || masterPickerIds.length === 0) return;
         setIsCloning(true);
@@ -555,6 +616,9 @@ export function MealsClient({ initialMeals, companies = [], initialCompanyId = n
                     </div>
                     <Button onClick={() => window.print()} variant="outline" className="gap-1.5 rounded-xl border-gray-200 bg-white hover:bg-gray-50 text-gray-700 font-bold h-10 px-4">
                         <Printer className="size-4" /> Print Menu
+                    </Button>
+                    <Button onClick={openSquareImport} variant="outline" className="gap-1.5 rounded-xl border-gray-200 bg-white hover:bg-violet-50 hover:text-violet-700 hover:border-violet-200 text-gray-700 font-bold h-10 px-4">
+                        <CloudDownload className="size-4 text-violet-600" /> Import from Square
                     </Button>
                     <Button onClick={openCreate} className="gap-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 shadow-lg shadow-violet-100 font-bold h-10 px-4">
                         <Plus className="size-4" /> Add Meal
@@ -1378,6 +1442,176 @@ export function MealsClient({ initialMeals, companies = [], initialCompanyId = n
                             </Button>
                         </DialogFooter>
                     </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* Import from Square Modal */}
+            <Dialog open={isSquareModalOpen} onOpenChange={setIsSquareModalOpen}>
+                <DialogContent className="sm:max-w-[780px] max-h-[88vh] flex flex-col">
+                    <DialogHeader>
+                        <DialogTitle className="flex items-center gap-2">
+                            <CloudDownload className="size-5 text-violet-600" />
+                            Import Meals from Square
+                        </DialogTitle>
+                        <DialogDescription>
+                            Select items from your Square catalog to import into <strong>{currentMenuLabel}</strong>. Photos and prices are copied automatically.
+                        </DialogDescription>
+                    </DialogHeader>
+
+                    {squareLoading ? (
+                        <div className="flex flex-col items-center justify-center py-20 gap-3 text-gray-500">
+                            <Loader2 className="size-8 animate-spin text-violet-600" />
+                            <p className="text-sm font-medium">Loading your Square item library...</p>
+                        </div>
+                    ) : (() => {
+                        const squareCategories = Array.from(new Set(squareItems.map(i => i.categoryName))).sort();
+                        const filteredSquareItems = squareItems.filter(item => {
+                            const matchesCat = squareCategoryFilter === 'all' || item.categoryName === squareCategoryFilter;
+                            const q = squareSearch.toLowerCase();
+                            const matchesSearch = !q ||
+                                item.name.toLowerCase().includes(q) ||
+                                item.categoryName.toLowerCase().includes(q) ||
+                                item.description.toLowerCase().includes(q);
+                            return matchesCat && matchesSearch;
+                        });
+
+                        return (
+                            <>
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 py-2">
+                                    <div className="relative">
+                                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-gray-400" />
+                                        <Input
+                                            placeholder="Search Square items..."
+                                            value={squareSearch}
+                                            onChange={(e) => setSquareSearch(e.target.value)}
+                                            className="pl-9 h-9 rounded-xl"
+                                        />
+                                    </div>
+                                    <Select value={squareCategoryFilter} onValueChange={(v) => v && setSquareCategoryFilter(v)}>
+                                        <SelectTrigger className="h-9 rounded-xl">
+                                            <SelectValue placeholder="All Square Categories" />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="all">All Square Categories ({squareItems.length})</SelectItem>
+                                            {squareCategories.map(cat => (
+                                                <SelectItem key={cat} value={cat}>{cat}</SelectItem>
+                                            ))}
+                                        </SelectContent>
+                                    </Select>
+                                    <Select value={squareTargetMealType} onValueChange={(v) => v && setSquareTargetMealType(v as MealType)}>
+                                        <SelectTrigger className="h-9 rounded-xl">
+                                            <SelectValue>
+                                                Import as: {squareTargetMealType.charAt(0).toUpperCase() + squareTargetMealType.slice(1)}
+                                            </SelectValue>
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="lunch">Import as: Lunch</SelectItem>
+                                            <SelectItem value="breakfast">Import as: Breakfast</SelectItem>
+                                            <SelectItem value="dinner">Import as: Dinner</SelectItem>
+                                            <SelectItem value="charcuterie">Import as: Charcuterie</SelectItem>
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+
+                                <div className="flex items-center justify-between py-2 border-y border-gray-100">
+                                    <span className="text-xs font-bold text-gray-500">
+                                        {squareSelectedIds.length} selected · Showing {filteredSquareItems.length} of {squareItems.length} items
+                                    </span>
+                                    <div className="flex gap-2">
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="sm"
+                                            className="h-7 text-xs font-bold"
+                                            onClick={() => setSquareSelectedIds(filteredSquareItems.map(i => i.id))}
+                                        >
+                                            Select Visible
+                                        </Button>
+                                        <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="sm"
+                                            className="h-7 text-xs font-bold text-gray-400"
+                                            onClick={() => setSquareSelectedIds([])}
+                                        >
+                                            Clear
+                                        </Button>
+                                    </div>
+                                </div>
+
+                                <div className="overflow-y-auto space-y-2 py-2 flex-1 pr-1">
+                                    {filteredSquareItems.length === 0 ? (
+                                        <div className="text-center py-12 text-sm text-gray-400">
+                                            No Square items match your filter.
+                                        </div>
+                                    ) : (
+                                        filteredSquareItems.map((item) => {
+                                            const checked = squareSelectedIds.includes(item.id);
+                                            return (
+                                                <div
+                                                    key={item.id}
+                                                    onClick={() =>
+                                                        setSquareSelectedIds(prev =>
+                                                            checked ? prev.filter(x => x !== item.id) : [...prev, item.id]
+                                                        )
+                                                    }
+                                                    className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all gap-3 ${
+                                                        checked ? 'border-violet-300 bg-violet-50/60' : 'border-gray-100 hover:bg-gray-50'
+                                                    }`}
+                                                >
+                                                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                                                        {checked ? (
+                                                            <CheckSquare className="size-4 text-violet-600 shrink-0" />
+                                                        ) : (
+                                                            <Square className="size-4 text-gray-300 shrink-0" />
+                                                        )}
+                                                        <div className="w-28 h-20 rounded-xl bg-gray-100 border border-gray-100 overflow-hidden shrink-0 flex items-center justify-center shadow-xs">
+                                                            {item.imageUrl ? (
+                                                                <img src={item.imageUrl} alt={item.name} className="size-full object-cover" />
+                                                            ) : (
+                                                                <UtensilsCrossed className="size-7 text-gray-300" />
+                                                            )}
+                                                        </div>
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className="flex items-center gap-2 flex-wrap">
+                                                                <p className="text-sm font-bold text-gray-900 truncate">{item.name}</p>
+                                                                <Badge variant="outline" className="text-[10px] font-semibold border-gray-200 text-gray-500">
+                                                                    {item.categoryName}
+                                                                </Badge>
+                                                            </div>
+                                                            <p className="text-xs font-bold text-violet-700 mt-0.5">
+                                                                {item.price > 0 ? `$${item.price.toFixed(2)}` : 'Variable price (defaults to $19.00)'}
+                                                            </p>
+                                                            {item.description && (
+                                                                <p className="text-[11px] text-gray-500 line-clamp-2 mt-0.5">
+                                                                    {item.description}
+                                                                </p>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })
+                                    )}
+                                </div>
+                            </>
+                        );
+                    })()}
+
+                    <DialogFooter className="pt-3 border-t border-gray-100">
+                        <Button type="button" variant="outline" onClick={() => setIsSquareModalOpen(false)}>Cancel</Button>
+                        <Button
+                            type="button"
+                            disabled={squareImporting || squareLoading || squareSelectedIds.length === 0}
+                            onClick={handleImportFromSquare}
+                            className="bg-violet-600 hover:bg-violet-700 text-white font-bold gap-1.5"
+                        >
+                            {squareImporting && <Loader2 className="size-4 animate-spin" />}
+                            {squareImporting
+                                ? 'Importing...'
+                                : `Import ${squareSelectedIds.length} Meal${squareSelectedIds.length === 1 ? '' : 's'}`}
+                        </Button>
+                    </DialogFooter>
                 </DialogContent>
             </Dialog>
 
