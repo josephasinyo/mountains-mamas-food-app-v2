@@ -97,6 +97,7 @@ export async function createCompany(formData: FormData) {
         const { data: allMeals } = await supabase
             .from('meals')
             .select('id, sort_order, meal_type')
+            .is('company_id', null)
             .eq('is_active', true);
             
         if (allMeals && allMeals.length > 0) {
@@ -307,6 +308,7 @@ export async function updateCompany(id: string, formData: FormData) {
     // Update app config based on payment method, custom branding settings, and allowed meal types
     const showPrices = updates.payment_method === 'direct_pay';
     const customWelcomeMessage = formData.get('custom_welcome_message') as string || null;
+    const allowCompanyMenuEditing = formData.get('allow_company_menu_editing') === 'true';
 
     const rawAllowedMealTypes = formData.get('allowed_meal_types');
     let allowedMealTypes: string[] | undefined = undefined;
@@ -322,6 +324,7 @@ export async function updateCompany(id: string, formData: FormData) {
         show_prices: showPrices,
         show_stripe_checkout: showPrices,
         use_mountain_mamas_branding: useMountainMamasBranding,
+        allow_company_menu_editing: allowCompanyMenuEditing,
         custom_welcome_message: customWelcomeMessage,
     };
     if (allowedMealTypes && allowedMealTypes.length > 0) {
@@ -634,6 +637,7 @@ export async function updateCompanyAllowedMealTypes(companyId: string, allowedMe
             const { data: nonLunchMeals } = await supabase
                 .from('meals')
                 .select('id, meal_type, sort_order')
+                .is('company_id', null)
                 .neq('meal_type', 'lunch');
 
             if (nonLunchMeals && nonLunchMeals.length > 0) {

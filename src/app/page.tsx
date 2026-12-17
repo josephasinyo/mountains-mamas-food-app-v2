@@ -12,10 +12,11 @@ interface PageProps {
 export default async function Home({ searchParams }: PageProps) {
     const supabase = await createClient();
     
-    // Fetch all active meals
+    // Fetch all active Master Menu meals
     const { data: meals } = await supabase
         .from('meals')
         .select('*')
+        .is('company_id', null)
         .eq('is_active', true)
         .order('sort_order', { ascending: true });
 

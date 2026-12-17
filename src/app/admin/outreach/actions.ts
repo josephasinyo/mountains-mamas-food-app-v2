@@ -1241,6 +1241,7 @@ export async function convertLeadToPartner(leadId: string) {
         const { data: allMeals } = await supabase
             .from('meals')
             .select('id, sort_order')
+            .is('company_id', null)
             .eq('is_active', true);
 
         if (allMeals && allMeals.length > 0) {

@@ -642,9 +642,26 @@ export function OrdersClient({
             const fieldsData = fieldsRes.data || [];
 
             let activeMeals: any[] = [];
-            if (selections && allMeals.length > 0) {
+            if (configData?.use_custom_menu) {
+                const selectionMap = new Map<string, boolean>(
+                    selections.map((s: any) => [s.meal_id, true])
+                );
+                activeMeals = allMeals.filter((m: any) =>
+                    m.company_id === companyId &&
+                    m.approval_status !== 'pending' &&
+                    m.approval_status !== 'rejected' &&
+                    (selections.length === 0 || selectionMap.has(m.id))
+                );
+                if (activeMeals.length === 0) {
+                    activeMeals = allMeals.filter((m: any) =>
+                        m.company_id === companyId &&
+                        m.approval_status !== 'pending' &&
+                        m.approval_status !== 'rejected'
+                    );
+                }
+            } else if (selections && allMeals.length > 0) {
                 const selectedIds = new Set(selections.map((s: any) => s.meal_id));
-                activeMeals = allMeals.filter((m: any) => selectedIds.has(m.id));
+                activeMeals = allMeals.filter((m: any) => !m.company_id && selectedIds.has(m.id));
             }
 
             setSelectedCompanyConfig(configData);
@@ -704,9 +721,26 @@ export function OrdersClient({
             const fieldsData = fieldsRes.data || [];
 
             let activeMeals: any[] = [];
-            if (selections && allMeals.length > 0) {
+            if (configData?.use_custom_menu) {
+                const selectionMap = new Map<string, boolean>(
+                    selections.map((s: any) => [s.meal_id, true])
+                );
+                activeMeals = allMeals.filter((m: any) =>
+                    m.company_id === companyId &&
+                    m.approval_status !== 'pending' &&
+                    m.approval_status !== 'rejected' &&
+                    (selections.length === 0 || selectionMap.has(m.id))
+                );
+                if (activeMeals.length === 0) {
+                    activeMeals = allMeals.filter((m: any) =>
+                        m.company_id === companyId &&
+                        m.approval_status !== 'pending' &&
+                        m.approval_status !== 'rejected'
+                    );
+                }
+            } else if (selections && allMeals.length > 0) {
                 const selectedIds = new Set(selections.map((s: any) => s.meal_id));
-                activeMeals = allMeals.filter((m: any) => selectedIds.has(m.id));
+                activeMeals = allMeals.filter((m: any) => !m.company_id && selectedIds.has(m.id));
             }
 
             setAddCompanyConfig(configData);

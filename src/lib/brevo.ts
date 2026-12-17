@@ -408,3 +408,131 @@ export async function sendCompanyStaffInviteEmail(staffEmail: string, staffName:
     });
 }
 
+function escapeHtml(text: string): string {
+    return text
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * Notifies Admin (Kim) when a tour company submits a new custom meal for approval.
+ */
+export async function sendAdminCustomMealRequestEmail(
+    companyName: string,
+    companyId: string,
+    meal: { name: string; meal_type?: string; category?: string; description?: string | null; box_includes?: string | null }
+) {
+    const adminEmail = process.env.ADMIN_EMAIL || 'mountainmamascafe@gmail.com';
+    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+    const reviewUrl = `${baseUrl}/admin/meals?company=${companyId}`;
+    const dashboardUrl = `${baseUrl}/admin`;
+
+    const htmlContent = `
+        <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #111827;">
+            <div style="background-color: #7c3aed; padding: 28px; text-align: center; border-radius: 16px 16px 0 0;">
+                <h1 style="color: white; margin: 0; font-size: 22px;">New Custom Meal Request</h1>
+                <p style="color: #ede9fe; margin: 6px 0 0 0; font-size: 14px;">Submitted by ${escapeHtml(companyName)}</p>
+            </div>
+            <div style="padding: 28px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 16px 16px;">
+                <p style="font-size: 15px; line-height: 22px;">
+                    <strong>${escapeHtml(companyName)}</strong> has submitted a new custom meal for their Specialty Menu. It will remain hidden from their ordering page until you approve it.
+                </p>
+
+                <div style="background-color: #f9fafb; padding: 20px; border-radius: 12px; margin: 20px 0; border: 1px solid #e5e7eb;">
+                    <p style="margin: 0 0 8px 0; font-size: 18px; font-weight: bold; color: #111827;">${escapeHtml(meal.name)}</p>
+                    <p style="margin: 0 0 8px 0; font-size: 13px; color: #6b7280; text-transform: uppercase;">
+                        ${escapeHtml(meal.meal_type || 'lunch')} · ${escapeHtml(meal.category || 'sandwich')}
+                    </p>
+                    ${meal.description ? `<p style="margin: 8px 0; font-size: 14px; color: #374151;"><strong>Description:</strong> ${meal.description}</p>` : ''}
+                    ${meal.box_includes ? `<p style="margin: 8px 0 0 0; font-size: 14px; color: #374151;"><strong>Includes:</strong> ${escapeHtml(meal.box_includes)}</p>` : ''}
+                </div>
+
+                <div style="margin-top: 24px;">
+                    <a href="${dashboardUrl}" style="display: inline-block; background-color: #7c3aed; color: white; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 14px; margin-right: 10px;">Review on Dashboard</a>
+                    <a href="${reviewUrl}" style="display: inline-block; background-color: #f3f4f6; color: #111827; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 14px;">Open Specialty Menu</a>
+                </div>
+            </div>
+        </div>
+    `;
+
+    return sendEmail({
+        to: [{ email: adminEmail, name: "Mountain Mama's Café Admin" }],
+        subject: `New Custom Meal Request from ${companyName}: ${meal.name}`,
+        htmlContent
+    });
+}
+
+/**
+ * Notifies a tour company that their submitted custom meal has been approved.
+ */
+export async function sendCompanyMealApprovedEmail(companyEmail: string, companyName: string, mealName: string) {
+    const portalUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/company/menu`;
+
+    const htmlContent = `
+        <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #111827;">
+            <div style="background-color: #059669; padding: 28px; text-align: center; border-radius: 16px 16px 0 0;">
+                <h1 style="color: white; margin: 0; font-size: 22px;">Custom Meal Approved!</h1>
+            </div>
+            <div style="padding: 28px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 16px 16px;">
+                <p style="font-size: 15px; line-height: 22px;">Hello <strong>${escapeHtml(companyName)}</strong>,</p>
+                <p style="font-size: 15px; line-height: 22px;">
+                    Great news! Your custom meal request <strong>&ldquo;${escapeHtml(mealName)}&rdquo;</strong> has been approved by Mountain Mama's Café and is now live on your Specialty Menu.
+                </p>
+                <a href="${portalUrl}" style="display: inline-block; background-color: #7c3aed; color: white; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 14px; margin-top: 16px;">View Your Menu</a>
+                <p style="margin-top: 28px; font-size: 13px; color: #6b7280; border-top: 1px solid #e5e7eb; padding-top: 16px;">
+                    Thank you for partnering with Mountain Mama's Café!
+                </p>
+            </div>
+        </div>
+    `;
+
+    return sendEmail({
+        to: [{ email: companyEmail, name: companyName }],
+        subject: `Approved: "${mealName}" is now on your Specialty Menu`,
+        htmlContent
+    });
+}
+
+/**
+ * Notifies a tour company that their submitted custom meal was denied, using the admin's custom message.
+ */
+export async function sendCompanyMealDeniedEmail(
+    companyEmail: string,
+    companyName: string,
+    mealName: string,
+    customMessage: string
+) {
+    const portalUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/company/menu`;
+    const formattedBody = escapeHtml(customMessage).replace(/\r?\n/g, '<br />');
+
+    const htmlContent = `
+        <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #111827;">
+            <div style="background-color: #e11d48; padding: 28px; text-align: center; border-radius: 16px 16px 0 0;">
+                <h1 style="color: white; margin: 0; font-size: 22px;">Custom Meal Request Update</h1>
+            </div>
+            <div style="padding: 28px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 16px 16px;">
+                <p style="font-size: 15px; line-height: 22px;">Hello <strong>${escapeHtml(companyName)}</strong>,</p>
+                <p style="font-size: 15px; line-height: 22px;">
+                    Regarding your custom meal request <strong>&ldquo;${escapeHtml(mealName)}&rdquo;</strong>:
+                </p>
+                <div style="background-color: #fff1f2; padding: 18px; border-radius: 12px; margin: 18px 0; border: 1px solid #fecdd3; font-size: 15px; line-height: 22px; color: #881337;">
+                    ${formattedBody}
+                </div>
+                <a href="${portalUrl}" style="display: inline-block; background-color: #7c3aed; color: white; padding: 12px 22px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 14px; margin-top: 8px;">Go to Menu Management</a>
+                <p style="margin-top: 28px; font-size: 13px; color: #6b7280; border-top: 1px solid #e5e7eb; padding-top: 16px;">
+                    Mountain Mama's Café
+                </p>
+            </div>
+        </div>
+    `;
+
+    return sendEmail({
+        to: [{ email: companyEmail, name: companyName }],
+        subject: `Update on your custom meal request: ${mealName}`,
+        htmlContent
+    });
+}
+

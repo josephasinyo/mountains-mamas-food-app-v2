@@ -2,6 +2,8 @@
 
 import { createAdminClient } from '@/lib/supabase/server';
 import { logActivity } from '@/lib/supabase/activity-log';
+import { sendCompanyMealApprovedEmail, sendCompanyMealDeniedEmail } from '@/lib/brevo';
+import { revalidatePath } from 'next/cache';
 
 async function uploadImage(file: File) {
     if (!file || file.size === 0) return null;
@@ -42,6 +44,8 @@ export async function createMeal(formData: FormData) {
     const lunch_package = formData.get('lunch_package') as any;
     const allow_split_box = formData.get('allow_split_box') === 'true';
     const is_active = formData.get('is_active') === 'true';
+    const rawCompanyId = formData.get('company_id') as string | null;
+    const company_id = rawCompanyId && rawCompanyId.trim() !== '' && rawCompanyId !== 'master' ? rawCompanyId.trim() : null;
     const imageFile = formData.get('image_file') as File | null;
     const standardImageFile = formData.get('standard_image_file') as File | null;
     const juniorImageFile = formData.get('junior_image_file') as File | null;
@@ -131,7 +135,8 @@ export async function createMeal(formData: FormData) {
             junior_box_includes: meal_type === 'lunch' ? juniorBoxIncludes : null,
             junior_box_lunch_image_url: meal_type === 'lunch' ? junior_box_lunch_image_url : null,
             sandwich_price: (meal_type === 'lunch' && sandwichPrice) ? parseFloat(sandwichPrice) : null,
-            sandwich_image_url: null
+            sandwich_image_url: null,
+            ...(company_id ? { company_id } : {}),
         };
 
         const { data, error } = await supabase
@@ -144,13 +149,31 @@ export async function createMeal(formData: FormData) {
             return { success: false, error: error.message };
         }
 
+        if (company_id) {
+            await Promise.all([
+                supabase.from('company_menu_selections').upsert({
+                    company_id,
+                    meal_id: data.id,
+                    is_selected: true,
+                    sort_order: data.sort_order || 0,
+                }, { onConflict: 'company_id,meal_id' }),
+                supabase.from('company_app_config')
+                    .update({ use_custom_menu: true })
+                    .eq('company_id', company_id),
+            ]);
+        }
+
         await logActivity({
             userRole: 'admin',
             action: 'meal_created',
             entityType: 'meal',
             entityId: data.id,
-            details: { name: name, price: price, meal_type: meal_type },
+            details: { name: name, price: price, meal_type: meal_type, company_id },
         });
+
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
 
         return { success: true, data };
     } catch (err: any) {
@@ -174,6 +197,8 @@ export async function updateMeal(id: string, formData: FormData) {
     const lunch_package = formData.get('lunch_package') as any;
     const allow_split_box = formData.get('allow_split_box') === 'true';
     const is_active = formData.get('is_active') === 'true';
+    const rawCompanyId = formData.get('company_id') as string | null;
+    const company_id = rawCompanyId && rawCompanyId.trim() !== '' && rawCompanyId !== 'master' ? rawCompanyId.trim() : null;
     const imageFile = formData.get('image_file') as File | null;
     const standardImageFile = formData.get('standard_image_file') as File | null;
     const juniorImageFile = formData.get('junior_image_file') as File | null;
@@ -362,5 +387,360 @@ export async function updateMealSortOrder(id: string, newOrder: number) {
         return { success: false, error: error.message };
     }
 
+    revalidatePath('/admin/meals');
+    revalidatePath('/company/menu');
+    revalidatePath('/', 'layout');
     return { success: true };
+}
+
+export async function cloneMealsToMenu(mealIds: string[], targetCompanyId: string | null) {
+    const supabase = createAdminClient();
+    const cleanTargetCompanyId = targetCompanyId && targetCompanyId !== 'master' ? targetCompanyId : null;
+
+    if (!mealIds || mealIds.length === 0) {
+        return { success: false, error: 'No meals selected to copy.' };
+    }
+
+    try {
+        const { data: sourceMeals, error: fetchError } = await supabase
+            .from('meals')
+            .select('*')
+            .in('id', mealIds)
+            .order('sort_order', { ascending: true });
+
+        if (fetchError || !sourceMeals || sourceMeals.length === 0) {
+            return { success: false, error: fetchError?.message || 'Source meals not found.' };
+        }
+
+        const { data: existingTargetMeals } = cleanTargetCompanyId
+            ? await supabase.from('meals').select('sort_order').eq('company_id', cleanTargetCompanyId)
+            : await supabase.from('meals').select('sort_order').is('company_id', null);
+
+        let nextSortOrder = (existingTargetMeals || []).reduce(
+            (max: number, m: any) => Math.max(max, m.sort_order || 0),
+            0
+        );
+
+        const payloads = sourceMeals.map((src: any) => {
+            nextSortOrder += 1;
+            const isSameMenu = (src.company_id || null) === cleanTargetCompanyId;
+            return {
+                name: isSameMenu ? `${src.name} (Copy)` : src.name,
+                name_es: src.name_es || null,
+                description: src.description,
+                image_url: src.image_url,
+                box_lunch_image_url: src.box_lunch_image_url,
+                junior_box_lunch_image_url: src.junior_box_lunch_image_url,
+                sandwich_image_url: src.sandwich_image_url,
+                price: src.price,
+                junior_price: src.junior_price,
+                sandwich_price: src.sandwich_price,
+                box_includes: src.box_includes,
+                junior_box_includes: src.junior_box_includes,
+                category: src.category,
+                meal_type: src.meal_type || 'lunch',
+                lunch_package: src.lunch_package,
+                allow_split_box: src.allow_split_box,
+                allergens: src.allergens || [],
+                is_active: src.is_active,
+                sort_order: nextSortOrder,
+                company_id: cleanTargetCompanyId,
+                source_meal_id: src.id,
+            };
+        });
+
+        const { data: insertedMeals, error: insertError } = await supabase
+            .from('meals')
+            .insert(payloads)
+            .select();
+
+        if (insertError) {
+            return { success: false, error: insertError.message };
+        }
+
+        if (cleanTargetCompanyId && insertedMeals && insertedMeals.length > 0) {
+            const selectionRows = insertedMeals.map((m: any) => ({
+                company_id: cleanTargetCompanyId,
+                meal_id: m.id,
+                is_selected: true,
+                sort_order: m.sort_order || 0,
+            }));
+
+            await Promise.all([
+                supabase.from('company_menu_selections').upsert(selectionRows, { onConflict: 'company_id,meal_id' }),
+                supabase.from('company_app_config')
+                    .update({ use_custom_menu: true })
+                    .eq('company_id', cleanTargetCompanyId),
+            ]);
+        }
+
+        await logActivity({
+            userRole: 'admin',
+            action: 'meals_cloned_to_menu',
+            entityType: 'meal',
+            entityId: cleanTargetCompanyId || undefined,
+            details: {
+                target_company_id: cleanTargetCompanyId,
+                count: insertedMeals?.length || 0,
+                source_meal_ids: mealIds,
+            },
+        });
+
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data: insertedMeals || [] };
+    } catch (err: any) {
+        console.error('[cloneMealsToMenu] Error:', err);
+        return { success: false, error: err?.message || 'Failed to clone meals.' };
+    }
+}
+
+export async function bulkUpdateBoxIncludes(
+    companyId: string,
+    findText: string,
+    replaceText: string,
+    caseSensitive: boolean = false
+) {
+    const supabase = createAdminClient();
+    if (!companyId || !findText) {
+        return { success: false, error: 'Company and search text are required.' };
+    }
+
+    try {
+        const { data: meals, error } = await supabase
+            .from('meals')
+            .select('id, box_includes, junior_box_includes')
+            .eq('company_id', companyId);
+
+        if (error) return { success: false, error: error.message };
+        if (!meals || meals.length === 0) {
+            return { success: false, error: 'No specialty meals found for this company.' };
+        }
+
+        const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+
+        let updatedCount = 0;
+        const updatedRows: { id: string; box_includes: string | null; junior_box_includes: string | null }[] = [];
+
+        for (const meal of meals) {
+            const origBox = meal.box_includes || '';
+            const origJr = meal.junior_box_includes || '';
+            const nextBox = origBox ? origBox.replace(regex, replaceText).replace(/\s{2,}/g, ' ').replace(/,\s*,/g, ',').trim() : meal.box_includes;
+            const nextJr = origJr ? origJr.replace(regex, replaceText).replace(/\s{2,}/g, ' ').replace(/,\s*,/g, ',').trim() : meal.junior_box_includes;
+
+            if (nextBox !== meal.box_includes || nextJr !== meal.junior_box_includes) {
+                const { error: updErr } = await supabase
+                    .from('meals')
+                    .update({ box_includes: nextBox, junior_box_includes: nextJr })
+                    .eq('id', meal.id);
+
+                if (!updErr) {
+                    updatedCount++;
+                    updatedRows.push({ id: meal.id, box_includes: nextBox, junior_box_includes: nextJr });
+                }
+            }
+        }
+
+        await logActivity({
+            userRole: 'admin',
+            action: 'specialty_menu_bulk_box_includes_updated',
+            entityType: 'company',
+            entityId: companyId,
+            details: { findText, replaceText, updatedCount },
+        });
+
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
+
+        return { success: true, updatedCount, updatedRows };
+    } catch (err: any) {
+        return { success: false, error: err?.message || 'Failed to update box includes.' };
+    }
+}
+
+export async function toggleCompanyCustomMenu(companyId: string, useCustomMenu: boolean) {
+    const supabase = createAdminClient();
+    const { error } = await supabase
+        .from('company_app_config')
+        .update({ use_custom_menu: useCustomMenu })
+        .eq('company_id', companyId);
+
+    if (error) {
+        return { success: false, error: error.message };
+    }
+
+    await logActivity({
+        userRole: 'admin',
+        action: useCustomMenu ? 'company_custom_menu_enabled' : 'company_custom_menu_disabled',
+        entityType: 'company',
+        entityId: companyId,
+    });
+
+    revalidatePath('/admin/meals');
+    revalidatePath('/admin/companies');
+    revalidatePath('/company/menu');
+    revalidatePath('/', 'layout');
+    return { success: true };
+}
+
+export async function toggleCompanyMenuEditing(companyId: string, allowEditing: boolean) {
+    const supabase = createAdminClient();
+    const { error } = await supabase
+        .from('company_app_config')
+        .update({ allow_company_menu_editing: allowEditing })
+        .eq('company_id', companyId);
+
+    if (error) {
+        return { success: false, error: error.message };
+    }
+
+    await logActivity({
+        userRole: 'admin',
+        action: allowEditing ? 'company_menu_self_editing_enabled' : 'company_menu_self_editing_disabled',
+        entityType: 'company',
+        entityId: companyId,
+    });
+
+    revalidatePath('/admin/meals');
+    revalidatePath('/admin/companies');
+    revalidatePath('/company/menu');
+    return { success: true };
+}
+
+export async function approveCompanyMealRequest(mealId: string) {
+    const supabase = createAdminClient();
+    try {
+        const { data: meal, error: fetchErr } = await supabase
+            .from('meals')
+            .select('*, tour_companies(id, name, email)')
+            .eq('id', mealId)
+            .single();
+
+        if (fetchErr || !meal) {
+            return { success: false, error: fetchErr?.message || 'Meal request not found.' };
+        }
+
+        const { data: updatedMeal, error: updateErr } = await supabase
+            .from('meals')
+            .update({
+                approval_status: 'approved',
+                is_active: true,
+                rejection_reason: null,
+            })
+            .eq('id', mealId)
+            .select()
+            .single();
+
+        if (updateErr) {
+            return { success: false, error: updateErr.message };
+        }
+
+        if (meal.company_id) {
+            await supabase.from('company_menu_selections').upsert({
+                company_id: meal.company_id,
+                meal_id: mealId,
+                is_selected: true,
+                sort_order: meal.sort_order || 0,
+            }, { onConflict: 'company_id,meal_id' });
+        }
+
+        const company = Array.isArray(meal.tour_companies) ? meal.tour_companies[0] : meal.tour_companies;
+        if (company?.email) {
+            try {
+                await sendCompanyMealApprovedEmail(company.email, company.name || 'Tour Company', meal.name);
+            } catch (emailErr) {
+                console.error('Failed to send approval email:', emailErr);
+            }
+        }
+
+        await logActivity({
+            userRole: 'admin',
+            action: 'meal_request_approved',
+            entityType: 'meal',
+            entityId: mealId,
+            details: { company_id: meal.company_id, name: meal.name },
+        });
+
+        revalidatePath('/admin');
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data: updatedMeal };
+    } catch (err: any) {
+        return { success: false, error: err?.message || 'Failed to approve meal request.' };
+    }
+}
+
+export async function denyCompanyMealRequest(mealId: string, customMessage: string) {
+    const supabase = createAdminClient();
+    const message = (customMessage || '').trim();
+    if (!message) {
+        return { success: false, error: 'Please write an email message explaining why the request was denied.' };
+    }
+
+    try {
+        const { data: meal, error: fetchErr } = await supabase
+            .from('meals')
+            .select('*, tour_companies(id, name, email)')
+            .eq('id', mealId)
+            .single();
+
+        if (fetchErr || !meal) {
+            return { success: false, error: fetchErr?.message || 'Meal request not found.' };
+        }
+
+        const { data: updatedMeal, error: updateErr } = await supabase
+            .from('meals')
+            .update({
+                approval_status: 'rejected',
+                is_active: false,
+                rejection_reason: message,
+            })
+            .eq('id', mealId)
+            .select()
+            .single();
+
+        if (updateErr) {
+            return { success: false, error: updateErr.message };
+        }
+
+        if (meal.company_id) {
+            await supabase
+                .from('company_menu_selections')
+                .update({ is_selected: false })
+                .eq('company_id', meal.company_id)
+                .eq('meal_id', mealId);
+        }
+
+        const company = Array.isArray(meal.tour_companies) ? meal.tour_companies[0] : meal.tour_companies;
+        if (company?.email) {
+            try {
+                await sendCompanyMealDeniedEmail(company.email, company.name || 'Tour Company', meal.name, message);
+            } catch (emailErr) {
+                console.error('Failed to send denial email:', emailErr);
+            }
+        }
+
+        await logActivity({
+            userRole: 'admin',
+            action: 'meal_request_denied',
+            entityType: 'meal',
+            entityId: mealId,
+            details: { company_id: meal.company_id, name: meal.name, message },
+        });
+
+        revalidatePath('/admin');
+        revalidatePath('/admin/meals');
+        revalidatePath('/company/menu');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data: updatedMeal };
+    } catch (err: any) {
+        return { success: false, error: err?.message || 'Failed to deny meal request.' };
+    }
 }

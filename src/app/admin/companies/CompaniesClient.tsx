@@ -66,6 +66,7 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
     const [discountPercentage, setDiscountPercentage] = useState('0');
     const [prepInstructions, setPrepInstructions] = useState('');
     const [useMountainMamasBranding, setUseMountainMamasBranding] = useState(false);
+    const [allowCompanyMenuEditing, setAllowCompanyMenuEditing] = useState(false);
     const [customWelcomeMessage, setCustomWelcomeMessage] = useState('');
     const [allowedMealTypes, setAllowedMealTypes] = useState<MealType[]>(['lunch']);
 
@@ -82,6 +83,7 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
         discountPercentage !== String(editingCompany.discount_percentage ?? 0) ||
         prepInstructions !== (editingCompany.prep_instructions || '') ||
         useMountainMamasBranding !== (editingCompany.company_app_config?.use_mountain_mamas_branding ?? false) ||
+        allowCompanyMenuEditing !== (editingCompany.company_app_config?.allow_company_menu_editing ?? false) ||
         customWelcomeMessage !== (editingCompany.company_app_config?.custom_welcome_message || '') ||
         JSON.stringify(allowedMealTypes.sort()) !== JSON.stringify((editingCompany.company_app_config?.allowed_meal_types || ['lunch']).slice().sort())
     ) : (
@@ -193,6 +195,7 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
         setDiscountPercentage('0');
         setPrepInstructions(DEFAULT_PREP_INSTRUCTIONS);
         setUseMountainMamasBranding(false);
+        setAllowCompanyMenuEditing(false);
         setCustomWelcomeMessage('');
         setAllowedMealTypes(['lunch']);
         setOpen(true);
@@ -210,6 +213,7 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
         setDiscountPercentage(String(company.discount_percentage ?? 0));
         setPrepInstructions(company.prep_instructions || DEFAULT_PREP_INSTRUCTIONS);
         setUseMountainMamasBranding(company.company_app_config?.use_mountain_mamas_branding ?? false);
+        setAllowCompanyMenuEditing(company.company_app_config?.allow_company_menu_editing ?? false);
         setCustomWelcomeMessage(company.company_app_config?.custom_welcome_message || '');
         setAllowedMealTypes(company.company_app_config?.allowed_meal_types || ['lunch']);
         setOpen(true);
@@ -230,6 +234,7 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
             formData.set('discount_percentage', discountPercentage);
             formData.set('prep_instructions', prepInstructions);
             formData.set('use_mountain_mamas_branding', String(useMountainMamasBranding));
+            formData.set('allow_company_menu_editing', String(allowCompanyMenuEditing));
             formData.set('custom_welcome_message', customWelcomeMessage);
             formData.set('allowed_meal_types', JSON.stringify(allowedMealTypes));
 
@@ -510,6 +515,9 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
                                                     <DropdownMenuContent align="end" className="w-[180px] rounded-xl border-gray-100 shadow-xl p-1">
                                                         <DropdownMenuItem onClick={() => openEdit(company)} className="rounded-lg gap-2 font-bold text-gray-700 focus:bg-violet-50 focus:text-violet-700">
                                                             <Pencil className="size-3.5" /> Edit Company
+                                                        </DropdownMenuItem>
+                                                        <DropdownMenuItem onClick={() => window.location.href = `/admin/meals?company=${company.id}`} className="rounded-lg gap-2 font-bold text-gray-700 focus:bg-violet-50 focus:text-violet-700">
+                                                            <UtensilsCrossed className="size-3.5" /> Specialty Menu
                                                         </DropdownMenuItem>
                                                         <DropdownMenuItem onClick={() => handleImpersonate(company.id, company.name)} className="rounded-lg gap-2 font-bold text-violet-600 focus:bg-violet-50 focus:text-violet-700">
                                                             <ExternalLink className="size-3.5" /> View Portal
@@ -983,6 +991,20 @@ export function CompaniesClient({ initialCompanies }: CompaniesClientProps) {
                                         className="data-[state=checked]:bg-violet-600"
                                     />
                                 </div>
+                                {editingCompany && (
+                                    <div className="flex items-center justify-between p-3.5 rounded-2xl border border-emerald-100/60 bg-emerald-50/20">
+                                        <div className="space-y-0.5">
+                                            <Label htmlFor="allow_company_menu_editing" className="text-xs font-bold text-emerald-900">Allow Company Menu Self-Editing</Label>
+                                            <p className="text-[10px] text-emerald-700/70 font-medium">Let this company add &amp; edit items on their Specialty Menu (requires Specialty Menu active)</p>
+                                        </div>
+                                        <Switch 
+                                            id="allow_company_menu_editing"
+                                            checked={allowCompanyMenuEditing} 
+                                            onCheckedChange={(val) => setAllowCompanyMenuEditing(val)}
+                                            className="data-[state=checked]:bg-emerald-600"
+                                        />
+                                    </div>
+                                )}
                                 <div className="space-y-1.5">
                                     <Label htmlFor="custom_welcome_message" className="text-xs font-bold text-gray-700">Custom Welcome Instructions</Label>
                                     <Textarea 

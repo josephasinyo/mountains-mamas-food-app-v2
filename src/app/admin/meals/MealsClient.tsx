@@ -4,7 +4,10 @@ import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { createMeal, updateMeal, deleteMeal, toggleMealActive, updateMealSortOrder } from './actions';
+import {
+    createMeal, updateMeal, deleteMeal, toggleMealActive, updateMealSortOrder,
+    cloneMealsToMenu, toggleCompanyCustomMenu, toggleCompanyMenuEditing
+} from './actions';
 import type { Meal, MealType } from '@/lib/supabase/types';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -17,6 +20,7 @@ import AllergenPicker from '@/components/allergens/AllergenPicker';
 import AllergenBadges from '@/components/allergens/AllergenBadges';
 import FormattedText from '@/components/ui/FormattedText';
 import RichTextEditor from '@/components/ui/RichTextEditor';
+import PendingMealRequestsCard from '../PendingMealRequestsCard';
 import {
     Dialog, DialogContent, DialogHeader, DialogTitle,
     DialogDescription, DialogFooter,
@@ -35,7 +39,7 @@ import {
     Plus, MoreHorizontal, Pencil, Trash2, Eye, EyeOff, 
     UtensilsCrossed, Upload, X, ImageIcon, LayoutGrid, List, Search,
     ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Printer, Coffee, Moon, Sparkles, Sun,
-    Bold, Italic, Highlighter
+    Bold, Italic, Highlighter, Copy, Building2, Globe, CheckSquare, Square, RotateCcw, Loader2
 } from 'lucide-react';
 
 const MEAL_TYPE_TABS: { key: 'all' | MealType; label: string; icon?: any }[] = [
@@ -46,12 +50,47 @@ const MEAL_TYPE_TABS: { key: 'all' | MealType; label: string; icon?: any }[] = [
     { key: 'charcuterie', label: 'Charcuterie', icon: Sparkles },
 ];
 
-interface MealsClientProps {
-    initialMeals: Meal[];
+interface CompanyMenuSummary {
+    id: string;
+    name: string;
+    slug: string;
+    status: string;
+    company_app_config?: {
+        use_custom_menu?: boolean;
+        allow_company_menu_editing?: boolean;
+    } | {
+        use_custom_menu?: boolean;
+        allow_company_menu_editing?: boolean;
+    }[] | null;
 }
 
-export function MealsClient({ initialMeals }: MealsClientProps) {
+interface MealsClientProps {
+    initialMeals: Meal[];
+    companies?: CompanyMenuSummary[];
+    initialCompanyId?: string | null;
+}
+
+export function MealsClient({ initialMeals, companies = [], initialCompanyId = null }: MealsClientProps) {
     const [meals, setMeals] = useState<Meal[]>(initialMeals);
+    const [selectedMenuCompanyId, setSelectedMenuCompanyId] = useState<string>(
+        initialCompanyId && companies.some(c => c.id === initialCompanyId) ? initialCompanyId : 'master'
+    );
+    const [companyConfigs, setCompanyConfigs] = useState<Record<string, { use_custom_menu: boolean; allow_company_menu_editing: boolean }>>(() => {
+        const map: Record<string, { use_custom_menu: boolean; allow_company_menu_editing: boolean }> = {};
+        for (const c of companies) {
+            const raw = Array.isArray(c.company_app_config) ? c.company_app_config[0] : c.company_app_config;
+            map[c.id] = {
+                use_custom_menu: Boolean(raw?.use_custom_menu),
+                allow_company_menu_editing: Boolean(raw?.allow_company_menu_editing),
+            };
+        }
+        return map;
+    });
+    const [isCloning, setIsCloning] = useState(false);
+    const [isTogglingSelfEdit, setIsTogglingSelfEdit] = useState(false);
+    const [isCopyFromMasterOpen, setIsCopyFromMasterOpen] = useState(false);
+    const [masterPickerIds, setMasterPickerIds] = useState<string[]>([]);
+
     const [activeMealTypeTab, setActiveMealTypeTab] = useState<'all' | MealType>('all');
     const [open, setOpen] = useState(false);
     const [editingMeal, setEditingMeal] = useState<Meal | null>(null);
@@ -255,6 +294,9 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
             formData.set('junior_image_url', (mealType === 'lunch' && !juniorImageFile && juniorImagePreview?.startsWith('http')) ? juniorImagePreview : '');
             
             formData.set('sandwich_price', (mealType === 'lunch' && sandwichPrice) ? sandwichPrice : '');
+            if (!editingMeal && selectedMenuCompanyId !== 'master') {
+                formData.set('company_id', selectedMenuCompanyId);
+            }
 
             const result = editingMeal
                 ? await updateMeal(editingMeal.id, formData)
@@ -266,6 +308,15 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                     toast.success(`"${name}" updated successfully`);
                 } else {
                     setMeals(prev => [result.data, ...prev]);
+                    if (selectedMenuCompanyId !== 'master') {
+                        setCompanyConfigs(prev => ({
+                            ...prev,
+                            [selectedMenuCompanyId]: {
+                                ...(prev[selectedMenuCompanyId] || { allow_company_menu_editing: false }),
+                                use_custom_menu: true,
+                            }
+                        }));
+                    }
                     toast.success(`"${name}" created successfully`);
                 }
                 closeDialog();
@@ -324,8 +375,104 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
         });
     };
 
+    const masterMeals = meals.filter(m => !m.company_id);
+    const currentMenuMeals = selectedMenuCompanyId === 'master'
+        ? masterMeals
+        : meals.filter(m => m.company_id === selectedMenuCompanyId);
+
+    const selectedCompany = selectedMenuCompanyId !== 'master'
+        ? companies.find(c => c.id === selectedMenuCompanyId) || null
+        : null;
+    const selectedCompanyConfig = selectedCompany
+        ? (companyConfigs[selectedCompany.id] || { use_custom_menu: false, allow_company_menu_editing: false })
+        : null;
+
+    const currentMenuLabel = selectedCompany ? `${selectedCompany.name} Specialty Menu` : 'Master Menu';
+
+    function handleMenuScopeChange(value: string) {
+        setSelectedMenuCompanyId(value);
+        if (typeof window !== 'undefined') {
+            const url = new URL(window.location.href);
+            if (value === 'master') url.searchParams.delete('company');
+            else url.searchParams.set('company', value);
+            window.history.replaceState({}, '', url.toString());
+        }
+    }
+
+    async function handleCopyFromMaster() {
+        if (!selectedCompany || masterPickerIds.length === 0) return;
+        setIsCloning(true);
+        try {
+            const res = await cloneMealsToMenu(masterPickerIds, selectedCompany.id);
+            if (res.success && res.data) {
+                setMeals(prev => [...prev, ...(res.data as Meal[])]);
+                setCompanyConfigs(prev => ({
+                    ...prev,
+                    [selectedCompany.id]: {
+                        ...(prev[selectedCompany.id] || { allow_company_menu_editing: false }),
+                        use_custom_menu: true,
+                    }
+                }));
+                setIsCopyFromMasterOpen(false);
+                setMasterPickerIds([]);
+                toast.success(`Copied ${res.data.length} meals into ${selectedCompany.name}'s Specialty Menu`);
+            } else {
+                toast.error(res.error || 'Failed to copy meals');
+            }
+        } finally {
+            setIsCloning(false);
+        }
+    }
+
+    async function handleToggleCustomMenu(useCustom: boolean) {
+        if (!selectedCompany) return;
+        const res = await toggleCompanyCustomMenu(selectedCompany.id, useCustom);
+        if (res.success) {
+            setCompanyConfigs(prev => ({
+                ...prev,
+                [selectedCompany.id]: {
+                    ...(prev[selectedCompany.id] || { allow_company_menu_editing: false }),
+                    use_custom_menu: useCustom,
+                }
+            }));
+            toast.success(
+                useCustom
+                    ? `${selectedCompany.name} is now using its Specialty Menu`
+                    : `${selectedCompany.name} switched back to the Master Menu`
+            );
+        } else {
+            toast.error(res.error || 'Failed to update menu mode');
+        }
+    }
+
+    async function handleToggleCompanyEditing(allowEditing: boolean) {
+        if (!selectedCompany || isTogglingSelfEdit) return;
+        setIsTogglingSelfEdit(true);
+        try {
+            const res = await toggleCompanyMenuEditing(selectedCompany.id, allowEditing);
+            if (res.success) {
+                setCompanyConfigs(prev => ({
+                    ...prev,
+                    [selectedCompany.id]: {
+                        ...(prev[selectedCompany.id] || { use_custom_menu: true }),
+                        allow_company_menu_editing: allowEditing,
+                    }
+                }));
+                toast.success(
+                    allowEditing
+                        ? `Self-editing enabled for ${selectedCompany.name}`
+                        : `Self-editing disabled for ${selectedCompany.name}`
+                );
+            } else {
+                toast.error(res.error || 'Failed to update editing permission');
+            }
+        } finally {
+            setIsTogglingSelfEdit(false);
+        }
+    }
+
     const filteredMeals = sortMealsList(
-        meals.filter(meal => {
+        currentMenuMeals.filter(meal => {
             const itemMealType = meal.meal_type || 'lunch';
             if (activeMealTypeTab !== 'all' && itemMealType !== activeMealTypeTab) return false;
             return (
@@ -366,15 +513,18 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
     return (
         <>
             {/* Header */}
-            <div className="flex items-center justify-between mb-6">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-5">
                 <div>
-                    <h1 className="text-2xl font-bold tracking-tight text-gray-900">Menu Management</h1>
+                    <h1 className="text-2xl font-bold tracking-tight text-gray-900">
+                        {selectedCompany ? `${selectedCompany.name} — Specialty Menu` : 'Menu Management'}
+                    </h1>
                     <p className="text-sm text-muted-foreground font-medium">
-                        {meals.length} meal{meals.length !== 1 ? 's' : ''} · {meals.filter(m => m.is_active).length} active
+                        {currentMenuMeals.length} meal{currentMenuMeals.length !== 1 ? 's' : ''} · {currentMenuMeals.filter(m => m.is_active).length} active
+                        {selectedCompany ? ' · Isolated company menu' : ' · Master Menu (default for all companies)'}
                     </p>
                 </div>
-                <div className="flex items-center gap-2">
-                    <div className="relative w-72 mr-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative w-64">
                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-gray-400" />
                         <Input 
                             placeholder="Search meals..." 
@@ -383,7 +533,7 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                             onChange={(e) => setSearch(e.target.value)}
                         />
                     </div>
-                    <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xl mr-2">
+                    <div className="flex items-center gap-1 bg-gray-100 p-1 rounded-xl">
                         <Button 
                             variant="ghost" 
                             size="sm" 
@@ -412,13 +562,109 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                 </div>
             </div>
 
+            {/* Menu Scope Selector Bar */}
+            {companies.length > 0 && (
+                <div className="mb-5 p-4 rounded-2xl bg-white border border-gray-100 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3 flex-wrap">
+                        <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider text-gray-500">
+                            {selectedMenuCompanyId === 'master' ? (
+                                <Globe className="size-4 text-violet-600" />
+                            ) : (
+                                <Building2 className="size-4 text-violet-600" />
+                            )}
+                            <span>Active Menu:</span>
+                        </div>
+                        <Select value={selectedMenuCompanyId} onValueChange={(v) => v && handleMenuScopeChange(v)}>
+                            <SelectTrigger className="w-[320px] h-10 rounded-xl border-gray-200 bg-gray-50/70 font-bold text-gray-900">
+                                <SelectValue>
+                                    {selectedCompany ? selectedCompany.name : 'Master Menu (Default for All Companies)'}
+                                </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent className="max-h-[340px]">
+                                <SelectItem value="master" className="font-bold">
+                                    🌐 Master Menu (Default for All Companies)
+                                </SelectItem>
+                                {companies.map((c) => {
+                                    const cfg = companyConfigs[c.id];
+                                    const count = meals.filter(m => m.company_id === c.id).length;
+                                    return (
+                                        <SelectItem key={c.id} value={c.id}>
+                                            <span className="font-semibold">{c.name}</span>
+                                            <span className="ml-2 text-[10px] text-gray-400">
+                                                {cfg?.use_custom_menu ? `· Specialty (${count})` : '· Master'}
+                                            </span>
+                                        </SelectItem>
+                                    );
+                                })}
+                            </SelectContent>
+                        </Select>
+                    </div>
+
+                    {selectedCompany && (
+                        <div className="flex flex-wrap items-center gap-2.5">
+                            {selectedCompanyConfig?.use_custom_menu && (
+                                <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-100">
+                                    <Switch
+                                        id="allow_company_editing"
+                                        disabled={isTogglingSelfEdit}
+                                        checked={Boolean(selectedCompanyConfig.allow_company_menu_editing)}
+                                        onCheckedChange={handleToggleCompanyEditing}
+                                        className="data-[state=checked]:bg-violet-600 scale-90"
+                                    />
+                                    <Label htmlFor="allow_company_editing" className="text-xs font-bold text-violet-900 cursor-pointer flex items-center gap-1.5">
+                                        <span>Allow Company Self-Editing</span>
+                                        {isTogglingSelfEdit && (
+                                            <Loader2 className="size-3.5 animate-spin text-violet-600" />
+                                        )}
+                                    </Label>
+                                </div>
+                            )}
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => {
+                                    setMasterPickerIds([]);
+                                    setIsCopyFromMasterOpen(true);
+                                }}
+                                className="h-9 rounded-xl border-gray-200 font-bold text-xs gap-1.5"
+                            >
+                                <Copy className="size-3.5 text-violet-600" />
+                                Copy from Master Menu
+                            </Button>
+                            {selectedCompanyConfig?.use_custom_menu ? (
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => handleToggleCustomMenu(false)}
+                                    className="h-9 rounded-xl text-xs font-bold text-gray-500 hover:text-rose-600 hover:bg-rose-50 gap-1.5"
+                                >
+                                    <RotateCcw className="size-3.5" />
+                                    Use Master Menu
+                                </Button>
+                            ) : currentMenuMeals.length > 0 ? (
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => handleToggleCustomMenu(true)}
+                                    className="h-9 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                                >
+                                    Activate Specialty Menu
+                                </Button>
+                            ) : null}
+                        </div>
+                    )}
+                </div>
+            )}
+
             {/* Meal Type Filter Tabs */}
             <div className="flex items-center gap-2 mb-6 overflow-x-auto pb-1">
                 {MEAL_TYPE_TABS.map((tab) => {
                     const Icon = tab.icon;
                     const count = tab.key === 'all' 
-                        ? meals.length 
-                        : meals.filter(m => (m.meal_type || 'lunch') === tab.key).length;
+                        ? currentMenuMeals.length 
+                        : currentMenuMeals.filter(m => (m.meal_type || 'lunch') === tab.key).length;
                     const isSelected = activeMealTypeTab === tab.key;
                     return (
                         <button
@@ -443,6 +689,64 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                 })}
             </div>
 
+            {/* Pending Meal Requests Banner */}
+            {(() => {
+                const pendingRequests = meals
+                    .filter(m => m.approval_status === 'pending' && (!selectedCompany || m.company_id === selectedCompany.id))
+                    .map(m => ({
+                        ...m,
+                        tour_companies: companies.find(c => c.id === m.company_id) || null,
+                    }));
+                if (pendingRequests.length === 0) return null;
+                return (
+                    <div className="mb-6">
+                        <PendingMealRequestsCard
+                            initialRequests={pendingRequests}
+                            onResolved={(mealId, newStatus) => {
+                                setMeals(prev =>
+                                    prev.map(m =>
+                                        m.id === mealId
+                                            ? { ...m, approval_status: newStatus, is_active: newStatus === 'approved' }
+                                            : m
+                                    )
+                                );
+                            }}
+                        />
+                    </div>
+                );
+            })()}
+
+            {/* Active Menu Status Line */}
+            <div className={`mb-5 px-4 py-2.5 rounded-2xl border text-xs font-semibold flex items-center gap-2 ${
+                selectedCompany
+                    ? selectedCompanyConfig?.use_custom_menu
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50/70 border-amber-200 text-amber-900'
+                    : 'bg-violet-50/60 border-violet-100 text-violet-900'
+            }`}>
+                <span className={`size-2 rounded-full shrink-0 ${
+                    selectedCompany
+                        ? selectedCompanyConfig?.use_custom_menu
+                            ? 'bg-emerald-500'
+                            : 'bg-amber-500'
+                        : 'bg-violet-600'
+                }`} />
+                {selectedCompany ? (
+                    selectedCompanyConfig?.use_custom_menu ? (
+                        <span><strong>Specialty Menu</strong> is currently active for {selectedCompany.name}.</span>
+                    ) : (
+                        <span><strong>Master Menu</strong> is currently active for {selectedCompany.name} (Specialty Menu is inactive).</span>
+                    )
+                ) : (
+                    <div className="space-y-0.5">
+                        <p><strong>Master Menu</strong> is currently active for all standard tour companies.</p>
+                        <p className="text-[11px] font-medium text-violet-700/80">
+                            Any meal you add, edit, or hide here updates the menu for all companies that use the Master Menu at once. Companies that have an active Specialty Menu won&apos;t be affected by changes here.
+                        </p>
+                    </div>
+                )}
+            </div>
+
             {/* Table */}
             {filteredMeals.length === 0 ? (
                 <Card className="rounded-[32px] border-none shadow-xl shadow-gray-200/50">
@@ -451,15 +755,38 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                             <UtensilsCrossed className="size-10 opacity-20" />
                         </div>
                         <p className="font-bold text-gray-900 text-lg">
-                            {search ? 'No meals match your search' : 'No meals yet'}
+                            {search
+                                ? 'No meals match your search'
+                                : selectedCompany
+                                    ? `${selectedCompany.name} is currently using the Master Menu`
+                                    : 'No meals yet'}
                         </p>
-                        <p className="text-sm font-medium mt-1">
-                            {search ? 'Try adjusting your search terms.' : 'Add your first meal to get started.'}
+                        <p className="text-sm font-medium mt-1 text-center max-w-md">
+                            {search
+                                ? 'Try adjusting your search terms.'
+                                : selectedCompany
+                                    ? 'Copy items from the Master Menu or add a custom meal to create a Specialty Menu for this tour company.'
+                                    : 'Add your first meal to get started.'}
                         </p>
                         {!search && (
-                            <Button className="mt-8 gap-2 rounded-xl bg-violet-600 hover:bg-violet-700 shadow-lg shadow-violet-100 px-8 h-12 font-bold" onClick={openCreate}>
-                                <Plus className="size-5" /> Add First Meal
-                            </Button>
+                            <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+                                {selectedCompany && (
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        className="gap-2 rounded-xl border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100 px-6 h-12 font-bold"
+                                        onClick={() => {
+                                            setMasterPickerIds([]);
+                                            setIsCopyFromMasterOpen(true);
+                                        }}
+                                    >
+                                        <Copy className="size-4" /> Copy Items from Master Menu
+                                    </Button>
+                                )}
+                                <Button className="gap-2 rounded-xl bg-violet-600 hover:bg-violet-700 shadow-lg shadow-violet-100 px-8 h-12 font-bold" onClick={openCreate}>
+                                    <Plus className="size-5" /> {selectedCompany ? 'Add Custom Meal' : 'Add First Meal'}
+                                </Button>
+                            </div>
                         )}
                     </CardContent>
                 </Card>
@@ -481,7 +808,7 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                         </TableHeader>
                         <TableBody>
                             {filteredMeals.map((meal, idx) => (
-                                <TableRow key={meal.id} className="border-gray-50 hover:bg-violet-50/10 transition-colors">
+                                <TableRow key={meal.id} className={`border-gray-50 hover:bg-violet-50/10 transition-colors ${selectedCompany && !selectedCompanyConfig?.use_custom_menu ? 'opacity-50 grayscale' : ''}`}>
                                     <TableCell className="pl-6">
                                         <div 
                                             className="group relative size-20 rounded-2xl bg-gray-50 flex items-center justify-center overflow-hidden flex-shrink-0 border border-gray-100 shadow-sm cursor-pointer hover:border-violet-300 transition-all mx-auto"
@@ -521,10 +848,20 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                                         <Badge 
                                             variant={meal.is_active ? 'default' : 'secondary'} 
                                             className={`text-[10px] font-bold rounded-lg px-2.5 py-0.5 uppercase tracking-wider ${
-                                                meal.is_active ? 'bg-emerald-50 text-emerald-700 border-emerald-100 hover:bg-emerald-50' : 'bg-gray-100 text-gray-400 border-gray-200'
+                                                meal.approval_status === 'pending'
+                                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                                    : meal.approval_status === 'rejected'
+                                                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                        : meal.is_active
+                                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-100 hover:bg-emerald-50'
+                                                            : 'bg-gray-100 text-gray-400 border-gray-200'
                                             }`}
                                         >
-                                            {meal.is_active ? 'Active' : 'Hidden'}
+                                            {meal.approval_status === 'pending'
+                                                ? 'Pending'
+                                                : meal.approval_status === 'rejected'
+                                                    ? 'Denied'
+                                                    : meal.is_active ? 'Active' : 'Hidden'}
                                         </Badge>
                                     </TableCell>
                                     <TableCell>
@@ -582,9 +919,15 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                 </Card>
             ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                    {filteredMeals.map((meal) => (
+                    {filteredMeals.map((meal) => {
+                        const isSpecialtyInactive = Boolean(selectedCompany && !selectedCompanyConfig?.use_custom_menu);
+                        return (
                         <Card key={meal.id} className={`rounded-[32px] border-none shadow-sm transition-all duration-300 group ${
-                            meal.is_active ? 'bg-white ring-1 ring-gray-100 hover:ring-violet-500 hover:shadow-2xl hover:shadow-violet-100' : 'bg-gray-50/80 opacity-70 grayscale'
+                            isSpecialtyInactive
+                                ? 'bg-gray-50/80 opacity-50 grayscale'
+                                : meal.is_active
+                                    ? 'bg-white ring-1 ring-gray-100 hover:ring-violet-500 hover:shadow-2xl hover:shadow-violet-100'
+                                    : 'bg-gray-50/80 opacity-70 grayscale'
                         }`}>
                             <CardContent className="p-6">
                                 <div className="aspect-video rounded-2xl bg-gray-100 mb-5 overflow-hidden relative">
@@ -600,9 +943,17 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                                             ${Number(meal.price).toFixed(2)}
                                         </div>
                                         <Badge className={`text-[10px] font-bold rounded-full px-2.5 py-0.5 uppercase tracking-wider shadow-sm border-none ${
-                                            meal.is_active ? 'bg-emerald-500 text-white' : 'bg-gray-400 text-white'
+                                            meal.approval_status === 'pending'
+                                                ? 'bg-amber-500 text-white'
+                                                : meal.approval_status === 'rejected'
+                                                    ? 'bg-rose-500 text-white'
+                                                    : meal.is_active ? 'bg-emerald-500 text-white' : 'bg-gray-400 text-white'
                                         }`}>
-                                            {meal.is_active ? 'Active' : 'Hidden'}
+                                            {meal.approval_status === 'pending'
+                                                ? 'Pending'
+                                                : meal.approval_status === 'rejected'
+                                                    ? 'Denied'
+                                                    : meal.is_active ? 'Active' : 'Hidden'}
                                         </Badge>
                                     </div>
                                     
@@ -613,6 +964,7 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                                             variant="secondary" 
                                             className="rounded-full bg-white hover:bg-violet-600 hover:text-white transition-all scale-75 group-hover:scale-100 duration-300"
                                             onClick={() => openEdit(meal)}
+                                            title="Edit Meal"
                                         >
                                             <Pencil className="size-4" />
                                         </Button>
@@ -679,13 +1031,25 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                                             <ChevronRight className="size-4" />
                                         </Button>
                                     </div>
-                                    <Button variant="ghost" size="sm" onClick={() => openEdit(meal)} className="h-7 text-[10px] font-black uppercase tracking-wider text-violet-600 hover:text-violet-700 hover:bg-violet-50 rounded-lg">
-                                        Edit Details
-                                    </Button>
+                                    <div className="flex items-center gap-1">
+                                        <Button variant="ghost" size="sm" onClick={() => openEdit(meal)} className="h-7 text-[10px] font-black uppercase tracking-wider text-violet-600 hover:text-violet-700 hover:bg-violet-50 rounded-lg">
+                                            Edit Details
+                                        </Button>
+                                        <Button
+                                            variant="ghost"
+                                            size="icon"
+                                            onClick={() => handleDelete(meal.id, meal.name)}
+                                            className="size-7 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
+                                            title="Remove meal"
+                                        >
+                                            <Trash2 className="size-3.5" />
+                                        </Button>
+                                    </div>
                                 </div>
                             </CardContent>
                         </Card>
-                    ))}
+                        );
+                    })}
                 </div>
             )}
 
@@ -1017,6 +1381,100 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                 </DialogContent>
             </Dialog>
 
+            {/* Copy from Master Menu Modal */}
+            <Dialog open={isCopyFromMasterOpen} onOpenChange={setIsCopyFromMasterOpen}>
+                <DialogContent className="sm:max-w-[720px] max-h-[85vh] flex flex-col">
+                    <DialogHeader>
+                        <DialogTitle>Copy Items from Master Menu</DialogTitle>
+                        <DialogDescription>
+                            Select meals to clone into {selectedCompany?.name}&apos;s Specialty Menu. You can edit any copied item afterward.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <div className="flex items-center justify-between py-2 border-b border-gray-100">
+                        <span className="text-xs font-bold text-gray-500">
+                            {masterPickerIds.length} of {masterMeals.length} selected
+                        </span>
+                        <div className="flex gap-2">
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs font-bold"
+                                onClick={() => setMasterPickerIds(masterMeals.filter(m => !m.meal_type || m.meal_type === 'lunch').map(m => m.id))}
+                            >
+                                Select Lunches
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs font-bold"
+                                onClick={() => setMasterPickerIds(masterMeals.map(m => m.id))}
+                            >
+                                Select All
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 text-xs font-bold text-gray-400"
+                                onClick={() => setMasterPickerIds([])}
+                            >
+                                Clear
+                            </Button>
+                        </div>
+                    </div>
+                    <div className="overflow-y-auto space-y-2 py-2 flex-1 pr-1">
+                        {masterMeals.map((m) => {
+                            const checked = masterPickerIds.includes(m.id);
+                            return (
+                                <div
+                                    key={m.id}
+                                    onClick={() => setMasterPickerIds(prev => checked ? prev.filter(x => x !== m.id) : [...prev, m.id])}
+                                    className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
+                                        checked ? 'border-violet-300 bg-violet-50/60' : 'border-gray-100 hover:bg-gray-50'
+                                    }`}
+                                >
+                                    <div className="flex items-center gap-3 min-w-0">
+                                        {checked ? (
+                                            <CheckSquare className="size-4 text-violet-600 shrink-0" />
+                                        ) : (
+                                            <Square className="size-4 text-gray-300 shrink-0" />
+                                        )}
+                                        <div className="w-36 h-24 rounded-xl bg-gray-100 border border-gray-100 overflow-hidden shrink-0 flex items-center justify-center shadow-xs">
+                                            {m.image_url ? (
+                                                <img src={m.image_url} alt={m.name} className="size-full object-cover" />
+                                            ) : (
+                                                <UtensilsCrossed className="size-8 text-gray-300" />
+                                            )}
+                                        </div>
+                                        <div className="min-w-0">
+                                            <p className="text-sm font-bold text-gray-900 truncate">{m.name}</p>
+                                            <p className="text-[11px] text-gray-400 capitalize">
+                                                {m.meal_type || 'lunch'} · {m.category}
+                                                {(!m.meal_type || m.meal_type === 'lunch') && m.lunch_package ? ` (${m.lunch_package})` : ''}
+                                                {' · '}${Number(m.price).toFixed(2)}
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                    <DialogFooter className="pt-3 border-t border-gray-100">
+                        <Button type="button" variant="outline" onClick={() => setIsCopyFromMasterOpen(false)}>Cancel</Button>
+                        <Button
+                            type="button"
+                            disabled={isCloning || masterPickerIds.length === 0}
+                            onClick={handleCopyFromMaster}
+                            className="bg-violet-600 hover:bg-violet-700 text-white font-bold"
+                        >
+                            {isCloning ? 'Copying...' : `Copy ${masterPickerIds.length} Meal${masterPickerIds.length === 1 ? '' : 's'}`}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+
             <ConfirmDialog
                 isOpen={!!mealToDelete}
                 onClose={() => setMealToDelete(null)}
@@ -1028,7 +1486,7 @@ export function MealsClient({ initialMeals }: MealsClientProps) {
                 variant="danger"
             />
             {(() => {
-                const activeMeals = meals.filter(m => m.is_active);
+                const activeMeals = currentMenuMeals.filter(m => m.is_active);
                 const mealChunks = [];
                 const chunkSize = 4;
                 for (let i = 0; i < activeMeals.length; i += chunkSize) {

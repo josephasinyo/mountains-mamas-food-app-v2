@@ -2,8 +2,10 @@
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
 import { logActivity } from '@/lib/supabase/activity-log';
+import { sendAdminCustomMealRequestEmail } from '@/lib/brevo';
 import { revalidatePath } from 'next/cache';
 import { cookies } from 'next/headers';
+import crypto from 'crypto';
 
 
 export async function getCompanyId() {
@@ -149,34 +151,48 @@ export async function getCompanyMenuSelections() {
         const companyId = await getCompanyId();
         const supabase = await createClient();
 
-        // Get all active meals
-        const { data: allMeals, error: mealsError } = await supabase
-            .from('meals')
-            .select('*')
-            .eq('is_active', true)
-            .order('sort_order', { ascending: true });
-
-        if (mealsError) throw mealsError;
-
-        // Get this company's selections
-        const { data: selections, error: selectionsError } = await supabase
-            .from('company_menu_selections')
-            .select('*')
-            .eq('company_id', companyId)
-            .order('sort_order', { ascending: true });
-
-        if (selectionsError) throw selectionsError;
-
-        // Get this company's config
+        // Get this company's config first to determine Master vs Specialty Menu
         const { data: config } = await supabase
             .from('company_app_config')
             .select('*')
             .eq('company_id', companyId)
             .single();
 
+        const useCustomMenu = Boolean(config?.use_custom_menu);
+
+        // Get active meals scoped to either this company's Specialty Menu or the Master Menu
+        let mealsQuery = supabase
+            .from('meals')
+            .select('*')
+            .order('sort_order', { ascending: true });
+
+        mealsQuery = useCustomMenu
+            ? mealsQuery.eq('company_id', companyId)
+            : mealsQuery.is('company_id', null).eq('is_active', true);
+
+        const [{ data: rawMeals, error: mealsError }, { data: selections, error: selectionsError }] = await Promise.all([
+            mealsQuery,
+            supabase
+                .from('company_menu_selections')
+                .select('*')
+                .eq('company_id', companyId)
+                .order('sort_order', { ascending: true })
+        ]);
+
+        if (mealsError) throw mealsError;
+        if (selectionsError) throw selectionsError;
+
+        const allMeals = useCustomMenu
+            ? (rawMeals || []).filter((m: any) =>
+                m.approval_status === 'pending' ||
+                m.approval_status === 'rejected' ||
+                m.is_active
+            )
+            : (rawMeals || []);
+
         return {
             success: true,
-            meals: allMeals,
+            meals: allMeals || [],
             selections: selections || [],
             config: config || {}
         };
@@ -227,6 +243,18 @@ export async function toggleMenuSelection(mealId: string, isSelected: boolean) {
     try {
         const companyId = await getCompanyId();
         const supabase = await createAdminClient(); // Use admin to handle potential RLS complexities for now
+
+        if (isSelected) {
+            const { data: mealRow } = await supabase
+                .from('meals')
+                .select('approval_status')
+                .eq('id', mealId)
+                .single();
+
+            if (mealRow?.approval_status === 'pending' || mealRow?.approval_status === 'rejected') {
+                return { success: false, error: 'This custom meal must be approved by Mountain Mama\'s Café before it can be enabled.' };
+            }
+        }
 
         if (isSelected) {
             // Check if already exists
@@ -299,6 +327,7 @@ export async function getActiveMasterMealTypes(): Promise<string[]> {
         const { data: activeMeals, error } = await supabase
             .from('meals')
             .select('meal_type')
+            .is('company_id', null)
             .eq('is_active', true);
 
         if (error || !activeMeals) return ['lunch'];
@@ -359,6 +388,7 @@ export async function updateAppConfig(updates: any) {
             const { data: nonLunchMeals } = await supabase
                 .from('meals')
                 .select('id, meal_type, sort_order')
+                .is('company_id', null)
                 .neq('meal_type', 'lunch');
 
             if (nonLunchMeals && nonLunchMeals.length > 0) {
@@ -783,6 +813,306 @@ export async function updateCompanyIngredientsConfig(mealPageOptions: { breads: 
     } catch (error: any) {
         console.error('Error updating company ingredients config:', error);
         return { success: false, error: error.message };
+    }
+}
+
+async function uploadCompanyMealImage(supabase: any, file: File | null, prefix: string): Promise<string | null> {
+    if (!file || file.size === 0) return null;
+    const ext = file.name.split('.').pop() || 'webp';
+    const fileName = `${prefix}-${crypto.randomUUID()}.${ext}`;
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const { data, error } = await supabase.storage
+        .from('meal-images')
+        .upload(fileName, buffer, { contentType: file.type });
+    if (error) throw error;
+    const { data: { publicUrl } } = supabase.storage.from('meal-images').getPublicUrl(data.path);
+    return publicUrl;
+}
+
+export async function createCompanySpecialtyMeal(formData: FormData) {
+    try {
+        const companyId = await getCompanyId();
+        const supabase = createAdminClient();
+
+        const { data: config } = await supabase
+            .from('company_app_config')
+            .select('use_custom_menu, allow_company_menu_editing')
+            .eq('company_id', companyId)
+            .single();
+
+        if (!config?.use_custom_menu || !config?.allow_company_menu_editing) {
+            return { success: false, error: 'Self-service menu editing is not enabled for your account.' };
+        }
+
+        const name = (formData.get('name') as string || '').trim();
+        const description = (formData.get('description') as string || '').trim();
+        const meal_type = (formData.get('meal_type') as string) || 'lunch';
+        const category = (formData.get('category') as string) || (meal_type !== 'lunch' ? meal_type : 'sandwich');
+        const lunch_package = (formData.get('lunch_package') as string) || 'box';
+        const allow_split_box = formData.get('allow_split_box') === 'true';
+        const box_includes = (formData.get('box_includes') as string || '').trim();
+        const junior_box_includes = (formData.get('junior_box_includes') as string || '').trim();
+
+        if (!name) return { success: false, error: 'Meal name is required.' };
+
+        let allergens: string[] = [];
+        const allergensRaw = formData.get('allergens');
+        if (typeof allergensRaw === 'string' && allergensRaw.trim()) {
+            try {
+                const parsed = JSON.parse(allergensRaw);
+                if (Array.isArray(parsed)) allergens = parsed;
+            } catch {
+                allergens = allergensRaw.split(',').map(s => s.trim()).filter(Boolean);
+            }
+        }
+
+        const imageFile = formData.get('image_file') as File | null;
+        const standardImageFile = formData.get('standard_image_file') as File | null;
+        const juniorImageFile = formData.get('junior_image_file') as File | null;
+
+        const image_url = (await uploadCompanyMealImage(supabase, imageFile, 'main')) || (formData.get('image_url') as string) || '';
+        const box_lunch_image_url = (await uploadCompanyMealImage(supabase, standardImageFile, 'std')) || (formData.get('standard_image_url') as string) || '';
+        const junior_box_lunch_image_url = (await uploadCompanyMealImage(supabase, juniorImageFile, 'jr')) || (formData.get('junior_image_url') as string) || '';
+
+        const { data: existingMeals } = await supabase
+            .from('meals')
+            .select('sort_order')
+            .eq('company_id', companyId);
+
+        const nextSortOrder = (existingMeals || []).reduce((max: number, m: any) => Math.max(max, m.sort_order || 0), 0) + 1;
+
+        const insertPayload: any = {
+            name,
+            description,
+            price: 19,
+            junior_price: meal_type === 'lunch' ? 17.5 : null,
+            sandwich_price: meal_type === 'lunch' && category === 'sandwich' ? 14.5 : null,
+            box_includes: meal_type === 'lunch' ? box_includes : null,
+            junior_box_includes: meal_type === 'lunch' ? junior_box_includes : null,
+            category,
+            meal_type,
+            lunch_package: meal_type === 'lunch' ? lunch_package : null,
+            allow_split_box: meal_type === 'lunch' ? allow_split_box : false,
+            allergens,
+            is_active: false,
+            approval_status: 'pending',
+            rejection_reason: null,
+            sort_order: nextSortOrder,
+            image_url,
+            box_lunch_image_url: meal_type === 'lunch' ? box_lunch_image_url : null,
+            junior_box_lunch_image_url: meal_type === 'lunch' ? junior_box_lunch_image_url : null,
+            sandwich_image_url: null,
+            company_id: companyId,
+        };
+
+        const { data, error } = await supabase
+            .from('meals')
+            .insert(insertPayload)
+            .select()
+            .single();
+
+        if (error) return { success: false, error: error.message };
+
+        await supabase.from('company_menu_selections').upsert({
+            company_id: companyId,
+            meal_id: data.id,
+            is_selected: false,
+            sort_order: nextSortOrder,
+        }, { onConflict: 'company_id,meal_id' });
+
+        try {
+            const { data: companyInfo } = await supabase
+                .from('tour_companies')
+                .select('name')
+                .eq('id', companyId)
+                .single();
+
+            await sendAdminCustomMealRequestEmail(
+                companyInfo?.name || 'Tour Company',
+                companyId,
+                {
+                    name: data.name,
+                    meal_type: data.meal_type,
+                    category: data.category,
+                    description: data.description,
+                    box_includes: data.box_includes,
+                }
+            );
+        } catch (emailErr) {
+            console.error('Failed to send admin meal request email:', emailErr);
+        }
+
+        await logActivity({
+            userRole: 'company',
+            action: 'company_specialty_meal_requested',
+            entityType: 'meal',
+            entityId: data.id,
+            details: { company_id: companyId, name },
+        });
+
+        revalidatePath('/admin');
+        revalidatePath('/company/menu');
+        revalidatePath('/admin/meals');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data };
+    } catch (error: any) {
+        console.error('Error creating company specialty meal:', error);
+        return { success: false, error: error.message || 'Failed to create meal' };
+    }
+}
+
+export async function updateCompanySpecialtyMeal(mealId: string, formData: FormData) {
+    try {
+        const companyId = await getCompanyId();
+        const supabase = createAdminClient();
+
+        const [{ data: config }, { data: existingMeal }] = await Promise.all([
+            supabase
+                .from('company_app_config')
+                .select('use_custom_menu, allow_company_menu_editing')
+                .eq('company_id', companyId)
+                .single(),
+            supabase
+                .from('meals')
+                .select('*')
+                .eq('id', mealId)
+                .single()
+        ]);
+
+        if (!config?.use_custom_menu || !config?.allow_company_menu_editing) {
+            return { success: false, error: 'Self-service menu editing is not enabled for your account.' };
+        }
+
+        if (!existingMeal || existingMeal.company_id !== companyId) {
+            return { success: false, error: 'Unauthorized: You can only edit your own specialty menu items.' };
+        }
+
+        const name = (formData.get('name') as string || '').trim();
+        const description = (formData.get('description') as string || '').trim();
+        const meal_type = (formData.get('meal_type') as string) || existingMeal.meal_type || 'lunch';
+        const category = (formData.get('category') as string) || existingMeal.category || 'sandwich';
+        const lunch_package = (formData.get('lunch_package') as string) || existingMeal.lunch_package || 'box';
+        const allow_split_box = formData.get('allow_split_box') === 'true';
+        const box_includes = (formData.get('box_includes') as string || '').trim();
+        const junior_box_includes = (formData.get('junior_box_includes') as string || '').trim();
+
+        if (!name) return { success: false, error: 'Meal name is required.' };
+
+        let allergens: string[] = [];
+        const allergensRaw = formData.get('allergens');
+        if (typeof allergensRaw === 'string' && allergensRaw.trim()) {
+            try {
+                const parsed = JSON.parse(allergensRaw);
+                if (Array.isArray(parsed)) allergens = parsed;
+            } catch {
+                allergens = allergensRaw.split(',').map(s => s.trim()).filter(Boolean);
+            }
+        }
+
+        const imageFile = formData.get('image_file') as File | null;
+        const standardImageFile = formData.get('standard_image_file') as File | null;
+        const juniorImageFile = formData.get('junior_image_file') as File | null;
+
+        const image_url = (await uploadCompanyMealImage(supabase, imageFile, 'main')) ?? ((formData.get('image_url') as string) || existingMeal.image_url || '');
+        const box_lunch_image_url = (await uploadCompanyMealImage(supabase, standardImageFile, 'std')) ?? ((formData.get('standard_image_url') as string) || existingMeal.box_lunch_image_url || '');
+        const junior_box_lunch_image_url = (await uploadCompanyMealImage(supabase, juniorImageFile, 'jr')) ?? ((formData.get('junior_image_url') as string) || existingMeal.junior_box_lunch_image_url || '');
+
+        // Pricing fields remain Admin-managed (preserved from existingMeal)
+        const updates: any = {
+            name,
+            description,
+            category,
+            meal_type,
+            lunch_package: meal_type === 'lunch' ? lunch_package : null,
+            allow_split_box: meal_type === 'lunch' ? allow_split_box : false,
+            allergens,
+            box_includes: meal_type === 'lunch' ? box_includes : null,
+            junior_box_includes: meal_type === 'lunch' ? junior_box_includes : null,
+            image_url,
+            box_lunch_image_url: meal_type === 'lunch' ? box_lunch_image_url : null,
+            junior_box_lunch_image_url: meal_type === 'lunch' ? junior_box_lunch_image_url : null,
+        };
+
+        const { data, error } = await supabase
+            .from('meals')
+            .update(updates)
+            .eq('id', mealId)
+            .eq('company_id', companyId)
+            .select()
+            .single();
+
+        if (error) return { success: false, error: error.message };
+
+        await logActivity({
+            userRole: 'company',
+            action: 'company_specialty_meal_updated',
+            entityType: 'meal',
+            entityId: mealId,
+            details: { company_id: companyId, name },
+        });
+
+        revalidatePath('/company/menu');
+        revalidatePath('/admin/meals');
+        revalidatePath('/', 'layout');
+
+        return { success: true, data };
+    } catch (error: any) {
+        console.error('Error updating company specialty meal:', error);
+        return { success: false, error: error.message || 'Failed to update meal' };
+    }
+}
+
+export async function deleteCompanySpecialtyMeal(mealId: string) {
+    try {
+        const companyId = await getCompanyId();
+        const supabase = createAdminClient();
+
+        const [{ data: config }, { data: existingMeal }] = await Promise.all([
+            supabase
+                .from('company_app_config')
+                .select('use_custom_menu, allow_company_menu_editing')
+                .eq('company_id', companyId)
+                .single(),
+            supabase
+                .from('meals')
+                .select('id, name, company_id')
+                .eq('id', mealId)
+                .single()
+        ]);
+
+        if (!config?.use_custom_menu || !config?.allow_company_menu_editing) {
+            return { success: false, error: 'Self-service menu editing is not enabled for your account.' };
+        }
+
+        if (!existingMeal || existingMeal.company_id !== companyId) {
+            return { success: false, error: 'Unauthorized: You can only delete your own specialty menu items.' };
+        }
+
+        const { error } = await supabase
+            .from('meals')
+            .delete()
+            .eq('id', mealId)
+            .eq('company_id', companyId);
+
+        if (error) return { success: false, error: error.message };
+
+        await logActivity({
+            userRole: 'company',
+            action: 'company_specialty_meal_deleted',
+            entityType: 'meal',
+            entityId: mealId,
+            details: { company_id: companyId, name: existingMeal.name },
+        });
+
+        revalidatePath('/company/menu');
+        revalidatePath('/admin/meals');
+        revalidatePath('/', 'layout');
+
+        return { success: true };
+    } catch (error: any) {
+        console.error('Error deleting company specialty meal:', error);
+        return { success: false, error: error.message || 'Failed to delete meal' };
     }
 }
 

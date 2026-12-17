@@ -77,16 +77,63 @@ export async function getGlobalSettings() {
 
 export async function getCompanyMeals(companyId: string): Promise<{ success: boolean; meals?: FoodItem[]; error?: string }> {
     try {
+        noStore();
         const supabase = await createClient();
 
-        console.log(`Fetching meals for companyId: ${companyId}`);
-        // Get this company's selected meals with their custom sort order
+        // Check if company uses a custom Specialty Menu
+        const { data: config } = await supabase
+            .from('company_app_config')
+            .select('use_custom_menu')
+            .eq('company_id', companyId)
+            .maybeSingle();
+
+        if (config?.use_custom_menu) {
+            // Return active specialty meals owned by this company, honoring company_menu_selections for hide/sort if present
+            const [{ data: specialtyMeals, error: specErr }, { data: selections }] = await Promise.all([
+                supabase
+                    .from('meals')
+                    .select('*')
+                    .eq('company_id', companyId)
+                    .eq('is_active', true)
+                    .eq('approval_status', 'approved')
+                    .order('sort_order', { ascending: true }),
+                supabase
+                    .from('company_menu_selections')
+                    .select('meal_id, is_selected, sort_order')
+                    .eq('company_id', companyId)
+            ]);
+
+            if (specErr) throw specErr;
+
+            const selectionMap = new Map<string, { is_selected: boolean; sort_order: number }>(
+                (selections || []).map((s: any) => [s.meal_id, s])
+            );
+
+            const meals = (specialtyMeals || [])
+                .filter((m: any) => {
+                    const sel = selectionMap.get(m.id);
+                    return sel ? Boolean(sel.is_selected) : true;
+                })
+                .map((m: any) => {
+                    const sel = selectionMap.get(m.id);
+                    return {
+                        ...m,
+                        sort_order: sel?.sort_order ?? m.sort_order ?? 0
+                    };
+                })
+                .sort((a: any, b: any) => (a.sort_order || 0) - (b.sort_order || 0));
+
+            return { success: true, meals };
+        }
+
+        // Standard Master Menu: get this company's selected master meals (company_id IS NULL)
         const { data: results, error: mealsError } = await supabase
             .from('company_menu_selections')
             .select('sort_order, meals(*)')
             .eq('company_id', companyId)
             .eq('is_selected', true)
             .eq('meals.is_active', true)
+            .is('meals.company_id', null)
             .order('sort_order', { ascending: true });
 
         if (mealsError) throw mealsError;
@@ -99,7 +146,6 @@ export async function getCompanyMeals(companyId: string): Promise<{ success: boo
                 sort_order: r.sort_order // Use the company-specific sort order
             }));
 
-        console.log(`Final meals count: ${meals.length}`);
         return { success: true, meals };
     } catch (error: any) {
         console.error('Error fetching company meals:', error);

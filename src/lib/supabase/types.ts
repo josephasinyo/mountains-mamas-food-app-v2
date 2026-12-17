@@ -46,6 +46,8 @@ export interface CompanyAppConfig {
     confirmation_page_fields: Record<string, any>;
     custom_welcome_message: string | null;
     use_mountain_mamas_branding: boolean;
+    use_custom_menu?: boolean;
+    allow_company_menu_editing?: boolean;
     created_at: string;
     updated_at: string;
 }
@@ -71,6 +73,10 @@ export interface Meal {
     allergens?: string[] | null;
     is_active: boolean;
     sort_order: number;
+    company_id?: string | null;
+    source_meal_id?: string | null;
+    approval_status?: 'pending' | 'approved' | 'rejected';
+    rejection_reason?: string | null;
     created_at: string;
     updated_at: string;
 }
@@ -84,6 +90,10 @@ export interface Ingredient {
     allergens?: string[] | null;
     is_active: boolean;
     sort_order: number;
+    company_id?: string | null;
+    source_meal_id?: string | null;
+    approval_status?: 'pending' | 'approved' | 'rejected';
+    rejection_reason?: string | null;
     created_at: string;
     updated_at: string;
 }

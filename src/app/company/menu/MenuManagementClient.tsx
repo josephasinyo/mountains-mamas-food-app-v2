@@ -6,12 +6,27 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
-import { UtensilsCrossed, Search, CheckCircle2, Info, Loader2, LayoutGrid, List, ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Printer } from 'lucide-react';
+import { UtensilsCrossed, Search, CheckCircle2, Info, Loader2, LayoutGrid, List, ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Printer, Plus, Pencil, Trash2, Upload, X } from 'lucide-react';
 import {
     Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table';
 import { Input } from '@/components/ui/input';
-import { toggleMenuSelection, updateMenuSortOrder } from '../actions';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import {
+    Dialog, DialogContent, DialogHeader, DialogTitle,
+    DialogDescription, DialogFooter,
+} from '@/components/ui/dialog';
+import {
+    Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from '@/components/ui/select';
+import AllergenPicker from '@/components/allergens/AllergenPicker';
+import RichTextEditor from '@/components/ui/RichTextEditor';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+import {
+    toggleMenuSelection, updateMenuSortOrder,
+    createCompanySpecialtyMeal, updateCompanySpecialtyMeal, deleteCompanySpecialtyMeal
+} from '../actions';
 import { toast } from 'sonner';
 import { motion } from 'framer-motion';
 import FormattedText from '@/components/ui/FormattedText';
@@ -22,6 +37,7 @@ interface MenuManagementClientProps {
 
 export default function MenuManagementClient({ initialData }: MenuManagementClientProps) {
     const { meals, selections, config } = initialData;
+    const canSelfEdit = Boolean(config?.use_custom_menu && config?.allow_company_menu_editing);
     const allowedMealTypes: string[] = (config?.allowed_meal_types && config.allowed_meal_types.length > 0)
         ? config.allowed_meal_types
         : ['lunch'];
@@ -78,6 +94,128 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
     };
 
     const [localMeals, setLocalMeals] = useState(sortCompanyMeals(availableMeals));
+
+    // Self-Editing Modal State (when allow_company_menu_editing is enabled)
+    const [editorOpen, setEditorOpen] = useState(false);
+    const [editingMeal, setEditingMeal] = useState<any | null>(null);
+    const [savingMeal, setSavingMeal] = useState(false);
+    const [mealToDelete, setMealToDelete] = useState<{ id: string; name: string } | null>(null);
+    const [mealName, setMealName] = useState('');
+    const [mealType, setMealType] = useState('lunch');
+    const [mealCategory, setMealCategory] = useState('sandwich');
+    const [lunchPackage, setLunchPackage] = useState('box');
+    const [mealDescription, setMealDescription] = useState('');
+    const [boxIncludes, setBoxIncludes] = useState('');
+    const [juniorBoxIncludes, setJuniorBoxIncludes] = useState('');
+    const [allowSplitBox, setAllowSplitBox] = useState(false);
+    const [selectedAllergens, setSelectedAllergens] = useState<string[]>([]);
+    const [imagePreview, setImagePreview] = useState<string | null>(null);
+    const [mainImageFile, setMainImageFile] = useState<File | null>(null);
+
+    function closeEditor() {
+        setEditorOpen(false);
+        setEditingMeal(null);
+        setMealName('');
+        setMealType('lunch');
+        setMealCategory('sandwich');
+        setLunchPackage('box');
+        setMealDescription('');
+        setBoxIncludes('');
+        setJuniorBoxIncludes('');
+        setAllowSplitBox(false);
+        setSelectedAllergens([]);
+        setImagePreview(null);
+        setMainImageFile(null);
+    }
+
+    function openCreateMeal() {
+        closeEditor();
+        setEditorOpen(true);
+    }
+
+    function openEditMeal(meal: any) {
+        setEditingMeal(meal);
+        setMealName(meal.name || '');
+        setMealType(meal.meal_type || 'lunch');
+        setMealCategory(meal.category || 'sandwich');
+        setLunchPackage(meal.lunch_package || 'box');
+        setMealDescription(meal.description || '');
+        setBoxIncludes(meal.box_includes || '');
+        setJuniorBoxIncludes(meal.junior_box_includes || '');
+        setAllowSplitBox(Boolean(meal.allow_split_box));
+        setSelectedAllergens(Array.isArray(meal.allergens) ? meal.allergens : []);
+        setImagePreview(meal.image_url || null);
+        setMainImageFile(null);
+        setEditorOpen(true);
+    }
+
+    function handleSelfImageChange(e: React.ChangeEvent<HTMLInputElement>) {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        if (file.size > 10 * 1024 * 1024) {
+            toast.error('Image size must be less than 10MB');
+            return;
+        }
+        setMainImageFile(file);
+        const reader = new FileReader();
+        reader.onloadend = () => setImagePreview(reader.result as string);
+        reader.readAsDataURL(file);
+    }
+
+    async function handleSaveCustomMeal(e: React.FormEvent) {
+        e.preventDefault();
+        if (!mealName.trim()) {
+            toast.error('Meal name is required');
+            return;
+        }
+        setSavingMeal(true);
+        try {
+            const fd = new FormData();
+            fd.set('name', mealName.trim());
+            fd.set('meal_type', mealType);
+            fd.set('category', mealType === 'lunch' ? mealCategory : mealType);
+            fd.set('lunch_package', lunchPackage);
+            fd.set('description', mealDescription);
+            fd.set('box_includes', mealType === 'lunch' ? boxIncludes : '');
+            fd.set('junior_box_includes', mealType === 'lunch' ? juniorBoxIncludes : '');
+            fd.set('allow_split_box', (mealType === 'lunch' && allowSplitBox) ? 'true' : 'false');
+            fd.set('allergens', JSON.stringify(selectedAllergens));
+            if (mainImageFile) fd.set('image_file', mainImageFile);
+            fd.set('image_url', (!mainImageFile && imagePreview?.startsWith('http')) ? imagePreview : '');
+
+            const res = editingMeal
+                ? await updateCompanySpecialtyMeal(editingMeal.id, fd)
+                : await createCompanySpecialtyMeal(fd);
+
+            if (res.success && res.data) {
+                if (editingMeal) {
+                    setLocalMeals(prev => prev.map(m => m.id === res.data.id ? res.data : m));
+                    toast.success(`"${mealName}" updated`);
+                } else {
+                    setLocalMeals(prev => [...prev, res.data]);
+                    setSelectedMealMap(prev => ({ ...prev, [res.data.id]: false }));
+                    toast.success(`"${mealName}" submitted for approval! You will receive an email once reviewed.`);
+                }
+                closeEditor();
+            } else {
+                toast.error(res.error || 'Failed to save meal');
+            }
+        } finally {
+            setSavingMeal(false);
+        }
+    }
+
+    async function executeDeleteCustomMeal() {
+        if (!mealToDelete) return;
+        const res = await deleteCompanySpecialtyMeal(mealToDelete.id);
+        if (res.success) {
+            setLocalMeals(prev => prev.filter(m => m.id !== mealToDelete.id));
+            toast.success(`"${mealToDelete.name}" deleted`);
+        } else {
+            toast.error(res.error || 'Failed to delete meal');
+        }
+        setMealToDelete(null);
+    }
 
     const filteredMeals = localMeals.filter((meal: any) => {
         const matchesType = selectedMealType === 'all' || (meal.meal_type || 'lunch') === selectedMealType;
@@ -153,7 +291,12 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                     <h1 className="text-3xl font-extrabold tracking-tight text-gray-900">Menu Management</h1>
                     <p className="text-gray-500 font-medium mt-1">Select the meals you want to offer to your guides and customers.</p>
                 </div>
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-3">
+                    {canSelfEdit && (
+                        <Button onClick={openCreateMeal} className="gap-1.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-bold h-10 px-4 shadow-md shadow-violet-100">
+                            <Plus className="size-4" /> Add Custom Meal
+                        </Button>
+                    )}
                     <Button onClick={() => window.print()} variant="outline" className="gap-1.5 rounded-xl border-gray-200 bg-white hover:bg-gray-50 text-gray-700 font-bold h-10 px-4">
                         <Printer className="size-4" /> Print Menu
                     </Button>
@@ -351,9 +494,17 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                                                 <span className="text-[8px] text-violet-600 border-t border-gray-100 mt-0.5 pt-0.5 font-bold uppercase tracking-wider">{displayLabel}</span>
                                             </div>
                                             <Badge className={`text-[10px] font-bold rounded-full px-2.5 py-0.5 uppercase tracking-wider shadow-sm border-none ${
-                                                isSelected ? 'bg-emerald-500 text-white' : 'bg-gray-400 text-white'
+                                                meal.approval_status === 'pending'
+                                                    ? 'bg-amber-500 text-white'
+                                                    : meal.approval_status === 'rejected'
+                                                        ? 'bg-rose-500 text-white'
+                                                        : isSelected ? 'bg-emerald-500 text-white' : 'bg-gray-400 text-white'
                                             }`}>
-                                                {isSelected ? 'Available' : 'Hidden'}
+                                                {meal.approval_status === 'pending'
+                                                    ? 'Pending Approval'
+                                                    : meal.approval_status === 'rejected'
+                                                        ? 'Denied'
+                                                        : isSelected ? 'Available' : 'Hidden'}
                                             </Badge>
                                         </div>
                                     </div>
@@ -375,6 +526,11 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                                         <div className="text-xs text-gray-500 font-medium line-clamp-2 leading-relaxed min-h-[32px]">
                                             {meal.description ? <FormattedText text={meal.description} /> : 'No description available for this item.'}
                                         </div>
+                                        {meal.approval_status === 'rejected' && meal.rejection_reason && (
+                                            <div className="mt-2 p-2 rounded-lg bg-rose-50 border border-rose-100 text-[11px] text-rose-700 font-medium">
+                                                <strong>Denial note:</strong> {meal.rejection_reason}
+                                            </div>
+                                        )}
                                     </div>
 
                                     <div className="pt-4 border-t border-gray-50 flex items-center justify-between">
@@ -399,11 +555,38 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                                             </Button>
                                             {pendingId === meal.id && <Loader2 className="size-3 text-violet-600 animate-spin ml-1" />}
                                         </div>
-                                        <Switch 
-                                            checked={isSelected} 
-                                            onCheckedChange={() => handleToggle(meal.id, isSelected)}
-                                            className="data-[state=checked]:bg-violet-600 scale-90"
-                                        />
+                                        <div className="flex items-center gap-2">
+                                            {canSelfEdit && (
+                                                <>
+                                                    <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        onClick={() => openEditMeal(meal)}
+                                                        className="size-7 text-gray-400 hover:text-violet-600 hover:bg-violet-50 rounded-lg"
+                                                        title="Edit Meal"
+                                                    >
+                                                        <Pencil className="size-3.5" />
+                                                    </Button>
+                                                    <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        onClick={() => setMealToDelete({ id: meal.id, name: meal.name })}
+                                                        className="size-7 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
+                                                        title="Delete Meal"
+                                                    >
+                                                        <Trash2 className="size-3.5" />
+                                                    </Button>
+                                                </>
+                                            )}
+                                            <Switch 
+                                                checked={isSelected} 
+                                                disabled={meal.approval_status === 'pending' || meal.approval_status === 'rejected'}
+                                                onCheckedChange={() => handleToggle(meal.id, isSelected)}
+                                                className="data-[state=checked]:bg-violet-600 scale-90"
+                                            />
+                                        </div>
                                     </div>
                                 </CardContent>
                             </Card>
@@ -525,10 +708,18 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                                                 <Badge 
                                                     variant={isSelected ? 'default' : 'secondary'} 
                                                     className={`text-[10px] font-bold rounded-lg px-2.5 py-0.5 uppercase tracking-wider ${
-                                                        isSelected ? 'bg-emerald-50 text-emerald-700 border-emerald-100 hover:bg-emerald-50' : 'bg-gray-100 text-gray-400 border-gray-200'
+                                                        meal.approval_status === 'pending'
+                                                            ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                                            : meal.approval_status === 'rejected'
+                                                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                                : isSelected ? 'bg-emerald-50 text-emerald-700 border-emerald-100 hover:bg-emerald-50' : 'bg-gray-100 text-gray-400 border-gray-200'
                                                     }`}
                                                 >
-                                                    {isSelected ? 'Active' : 'Disabled'}
+                                                    {meal.approval_status === 'pending'
+                                                        ? 'Pending'
+                                                        : meal.approval_status === 'rejected'
+                                                            ? 'Denied'
+                                                            : isSelected ? 'Active' : 'Disabled'}
                                                 </Badge>
                                                 {pendingId === meal.id && <Loader2 className="size-3 text-violet-600 animate-spin" />}
                                             </div>
@@ -556,11 +747,38 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                                             </div>
                                         </TableCell>
                                         <TableCell className="text-right pr-6">
-                                            <Switch 
-                                                checked={isSelected} 
-                                                onCheckedChange={() => handleToggle(meal.id, isSelected)}
-                                                className="data-[state=checked]:bg-violet-600 scale-90"
-                                            />
+                                            <div className="inline-flex items-center gap-2 justify-end">
+                                                {canSelfEdit && (
+                                                    <>
+                                                        <Button
+                                                            type="button"
+                                                            variant="ghost"
+                                                            size="icon"
+                                                            onClick={() => openEditMeal(meal)}
+                                                            className="size-7 text-gray-400 hover:text-violet-600 hover:bg-violet-50 rounded-lg"
+                                                            title="Edit Meal"
+                                                        >
+                                                            <Pencil className="size-3.5" />
+                                                        </Button>
+                                                        <Button
+                                                            type="button"
+                                                            variant="ghost"
+                                                            size="icon"
+                                                            onClick={() => setMealToDelete({ id: meal.id, name: meal.name })}
+                                                            className="size-7 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
+                                                            title="Delete Meal"
+                                                        >
+                                                            <Trash2 className="size-3.5" />
+                                                        </Button>
+                                                    </>
+                                                )}
+                                                <Switch 
+                                                    checked={isSelected} 
+                                                    disabled={meal.approval_status === 'pending' || meal.approval_status === 'rejected'}
+                                                    onCheckedChange={() => handleToggle(meal.id, isSelected)}
+                                                    className="data-[state=checked]:bg-violet-600 scale-90"
+                                                />
+                                            </div>
                                         </TableCell>
                                     </TableRow>
                                 );
@@ -593,7 +811,7 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
             </div>
 
             {(() => {
-                const activeMeals = localMeals.filter(m => m.is_active && (selectedMealMap[m.id] ?? (!m.meal_type || m.meal_type === 'lunch')));
+                const activeMeals = localMeals.filter(m => m.is_active && m.approval_status !== 'pending' && m.approval_status !== 'rejected' && (selectedMealMap[m.id] ?? (!m.meal_type || m.meal_type === 'lunch')));
                 const mealChunks = [];
                 const chunkSize = 4;
                 for (let i = 0; i < activeMeals.length; i += chunkSize) {
@@ -760,6 +978,158 @@ export default function MenuManagementClient({ initialData }: MenuManagementClie
                     }
                 }
             `}} />
+            {/* Self-Editing Meal Dialog */}
+            {canSelfEdit && (
+                <>
+                    <Dialog open={editorOpen} onOpenChange={(val) => !val && closeEditor()}>
+                        <DialogContent className="sm:max-w-[580px] max-h-[90vh] overflow-y-auto">
+                            <DialogHeader>
+                                <DialogTitle>{editingMeal ? 'Edit Specialty Meal' : 'Add Custom Specialty Meal'}</DialogTitle>
+                                <DialogDescription>
+                                    Customize this item for your company&apos;s ordering page. Pricing is managed by Mountain Mama&apos;s Café.
+                                </DialogDescription>
+                            </DialogHeader>
+                            <form onSubmit={handleSaveCustomMeal} className="space-y-4 mt-2">
+                                <div className="space-y-1.5">
+                                    <Label htmlFor="co_meal_name">Meal Name *</Label>
+                                    <Input
+                                        id="co_meal_name"
+                                        required
+                                        value={mealName}
+                                        onChange={(e) => setMealName(e.target.value)}
+                                        placeholder="e.g. Turkey & Havarti"
+                                    />
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div className="space-y-1.5">
+                                        <Label>Meal Type</Label>
+                                        <Select value={mealType} onValueChange={(v) => v && setMealType(v)}>
+                                            <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                                            <SelectContent>
+                                                {allowedMealTypes.map(t => (
+                                                    <SelectItem key={t} value={t} className="capitalize">{t}</SelectItem>
+                                                ))}
+                                            </SelectContent>
+                                        </Select>
+                                    </div>
+                                    {mealType === 'lunch' && (
+                                        <div className="space-y-1.5">
+                                            <Label>Category</Label>
+                                            <Select value={mealCategory} onValueChange={(v) => v && setMealCategory(v)}>
+                                                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value="sandwich">Sandwich</SelectItem>
+                                                    <SelectItem value="salad">Salad</SelectItem>
+                                                    <SelectItem value="cookie">Cookie</SelectItem>
+                                                    <SelectItem value="other">Other</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <Label>Description</Label>
+                                    <RichTextEditor
+                                        value={mealDescription}
+                                        onChange={setMealDescription}
+                                        placeholder="Describe the ingredients..."
+                                        minHeight="90px"
+                                    />
+                                </div>
+
+                                {mealType === 'lunch' && (
+                                    <>
+                                        <div className="space-y-1.5">
+                                            <Label>Lunch Package</Label>
+                                            <Select value={lunchPackage} onValueChange={(v) => v && setLunchPackage(v)}>
+                                                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value="box">Box Lunch</SelectItem>
+                                                    <SelectItem value="bag">Bag Lunch</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                        <div className="space-y-1.5">
+                                            <Label htmlFor="co_box_includes">Box / Bag Includes *</Label>
+                                            <Textarea
+                                                id="co_box_includes"
+                                                rows={3}
+                                                required
+                                                value={boxIncludes}
+                                                onChange={(e) => setBoxIncludes(e.target.value)}
+                                                placeholder="List everything included in the lunch..."
+                                            />
+                                        </div>
+                                        <div className="flex items-center gap-3 py-2">
+                                            <Switch checked={allowSplitBox} onCheckedChange={setAllowSplitBox} id="co_split_box" />
+                                            <Label htmlFor="co_split_box" className="cursor-pointer font-bold text-violet-700">
+                                                Enable Junior Box
+                                            </Label>
+                                        </div>
+                                        {allowSplitBox && (
+                                            <div className="space-y-1.5">
+                                                <Label htmlFor="co_junior_includes">Junior Includes</Label>
+                                                <Input
+                                                    id="co_junior_includes"
+                                                    value={juniorBoxIncludes}
+                                                    onChange={(e) => setJuniorBoxIncludes(e.target.value)}
+                                                    placeholder="Smaller sandwich, chips, cookie..."
+                                                />
+                                            </div>
+                                        )}
+                                    </>
+                                )}
+
+                                <div className="space-y-1.5">
+                                    <Label>Meal Image</Label>
+                                    {imagePreview ? (
+                                        <div className="relative aspect-video w-full rounded-lg overflow-hidden border bg-muted group">
+                                            <img src={imagePreview} alt="Preview" className="size-full object-cover" />
+                                            <button
+                                                type="button"
+                                                onClick={() => { setImagePreview(null); setMainImageFile(null); }}
+                                                className="absolute top-2 right-2 size-8 rounded-full bg-black/50 text-white flex items-center justify-center"
+                                            >
+                                                <X className="size-4" />
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <label htmlFor="co_meal_image" className="flex flex-col items-center justify-center aspect-video w-full rounded-lg border-2 border-dashed border-gray-200 hover:border-violet-400 cursor-pointer">
+                                            <Upload className="size-5 text-gray-400 mb-1" />
+                                            <span className="text-xs font-medium text-gray-500">Click to upload image</span>
+                                        </label>
+                                    )}
+                                    <input id="co_meal_image" type="file" accept="image/*" className="hidden" onChange={handleSelfImageChange} />
+                                </div>
+
+                                <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
+                                    <AllergenPicker selectedAllergens={selectedAllergens} onChange={setSelectedAllergens} />
+                                </div>
+
+                                <DialogFooter className="pt-3 border-t border-gray-100">
+                                    <Button type="button" variant="outline" onClick={closeEditor}>Cancel</Button>
+                                    <Button type="submit" disabled={savingMeal} className="bg-violet-600 hover:bg-violet-700 text-white font-bold">
+                                        {savingMeal ? 'Saving...' : editingMeal ? 'Save Changes' : 'Add Meal'}
+                                    </Button>
+                                </DialogFooter>
+                            </form>
+                        </DialogContent>
+                    </Dialog>
+
+                    <ConfirmDialog
+                        isOpen={!!mealToDelete}
+                        onClose={() => setMealToDelete(null)}
+                        onConfirm={executeDeleteCustomMeal}
+                        title="Delete Specialty Meal"
+                        description={`Are you sure you want to delete "${mealToDelete?.name}" from your specialty menu?`}
+                        confirmText="Delete"
+                        cancelText="Cancel"
+                        variant="danger"
+                    />
+                </>
+            )}
         </div>
     );
 }

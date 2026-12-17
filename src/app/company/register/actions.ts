@@ -153,6 +153,7 @@ export async function registerCompany(formData: any) {
         const { data: allMeals } = await supabase
             .from('meals')
             .select('id, sort_order, meal_type')
+            .is('company_id', null)
             .eq('is_active', true);
 
         if (allMeals && allMeals.length > 0) {

@@ -9,6 +9,7 @@ import {
     CalendarDays, TrendingUp, ArrowUpRight, Clock, ArrowRight, Activity,
 } from 'lucide-react';
 import RecentOrdersTable from './RecentOrdersTable';
+import PendingMealRequestsCard from './PendingMealRequestsCard';
 
 export const dynamic = 'force-dynamic';
 
@@ -44,15 +45,17 @@ export default async function AdminDashboard() {
         { count: totalMeals },
         { data: monthOrdersData },
         { data: recentOrders },
+        { data: pendingMealRequests },
         { data: { user } },
     ] = await Promise.all([
         fetchAllOrdersData(),
         supabaseAdmin.from('orders').select('status, custom_fields, tour_date, pickup_time, order_items(quantity)').eq('tour_date', today),
         supabaseAdmin.from('orders').select('status, custom_fields, tour_date, pickup_time, order_items(quantity)').eq('status', 'pending'),
         supabaseAdmin.from('tour_companies').select('*', { count: 'exact', head: true }).eq('status', 'active'),
-        supabaseAdmin.from('meals').select('*', { count: 'exact', head: true }).eq('is_active', true),
+        supabaseAdmin.from('meals').select('*', { count: 'exact', head: true }).is('company_id', null).eq('is_active', true),
         supabaseAdmin.from('orders').select('status, custom_fields, tour_date, pickup_time, order_items(quantity)').gte('created_at', monthStart),
         supabaseAdmin.from('orders').select('*, tour_companies(name), order_items(*)').order('created_at', { ascending: false }).limit(8),
+        supabaseAdmin.from('meals').select('id, name, description, box_includes, image_url, meal_type, category, company_id, created_at, tour_companies(id, name, email)').eq('approval_status', 'pending').order('created_at', { ascending: false }),
         supabaseClient.auth.getUser()
     ]);
 
@@ -177,6 +180,11 @@ export default async function AdminDashboard() {
                     </Card>
                 ))}
             </div>
+
+            {/* Pending Custom Meal Requests */}
+            {userRole === 'admin' && pendingMealRequests && pendingMealRequests.length > 0 && (
+                <PendingMealRequestsCard initialRequests={pendingMealRequests} />
+            )}
 
             {/* Main content - Recent Orders */}
             <div className="space-y-4">
